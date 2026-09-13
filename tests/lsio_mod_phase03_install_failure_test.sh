@@ -158,13 +158,14 @@ prepare_plex_case() {
   icu_data_sha="$(sha_file "$runtime_lib_dir/libicudataplex.so.69")"
 
   cat > "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_PINS
-meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
+meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
 detect|1|plex|plex-install-fail|linux-arm64|plex_pms:pristine|$pms_path|$pms_sha
 detect|1|plex|plex-install-fail|linux-arm64|plex_pms:patched|$pms_path|$pms_patched_sha
 detect|1|plex|plex-install-fail|linux-arm64|plex_pms:source-id-patched|$pms_path|$pms_source_id_patched_sha
 detect|1|plex|plex-install-fail|linux-arm64|plex_scanner:pristine|$scanner_path|$scanner_sha
 detect|1|plex|plex-install-fail|linux-arm64|plex_scanner:patched|$scanner_path|$scanner_patched_sha
-artifact|1|plex|plex-install-fail|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|$target_path|$current_sha
+artifact|2|plex|plex-install-fail|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|$target_path|$current_sha|supported
+source-id|1|plex|plex-install-fail|linux-arm64|2022-09-29 15:55:41 a29f9949895322123f7c38fbe94c649a9d6e6c9cd0c3b41c96d694552f26b309|2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc
 pre|2|plex|plex-install-fail|linux-arm64|target_sqlite|lscr.io/linuxserver/plex:fixture|sha256:fixture|$target_path|$baseline_sha
 pre|2|plex|plex-install-fail|linux-arm64|plex_icu_linked:libicuucplex.so.69|lscr.io/linuxserver/plex:fixture|sha256:fixture|$runtime_lib_dir/libicuucplex.so.69|$icu_uc_sha
 pre|2|plex|plex-install-fail|linux-arm64|plex_icu_linked:libicui18nplex.so.69|lscr.io/linuxserver/plex:fixture|sha256:fixture|$runtime_lib_dir/libicui18nplex.so.69|$icu_i18n_sha
@@ -221,10 +222,10 @@ prepare_emby_case() {
   dll_sha="$(sha_file "$dll_path")"
 
   cat > "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_PINS
-meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
+meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
 detect|1|emby|emby-install-fail|linux-arm64|emby_deps|$deps_path|$deps_sha
 detect|1|emby|emby-install-fail|linux-arm64|emby_dll|$dll_path|$dll_sha
-artifact|1|emby|emby-install-fail|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|$target_path|$current_sha
+artifact|2|emby|emby-install-fail|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|$target_path|$current_sha|supported
 pre|2|emby|emby-install-fail|linux-arm64|target_sqlite|lscr.io/linuxserver/emby:fixture|-|$target_path|$baseline_sha
 EOF_PINS
 

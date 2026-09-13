@@ -7,7 +7,7 @@ and SHA derivation.
 
 Use:
 
-- `docs/baked-pins-schema.md` for schema v3 row fields, validator reject rules,
+- `docs/baked-pins-schema.md` for schema v4 row fields, validator reject rules,
   target-path rules, detector matching, curation status, moving image aliases,
   and digest provenance.
 - `docs/runtime-baseline-derivation.md` for OCI extraction and SHA-256
@@ -31,79 +31,59 @@ source-id pin.
 
 ## Add A Version
 
-Add a new supported Plex or Emby server version in this order.
+Add a Plex or Emby server version in this order.
 
-1. Add one `pins/runtime-support.tsv` row.
-   - `mod`: `plex` or `emby`.
-   - `server_id`: stable support-window id, such as `plex-1.43.2` or
-     `emby-4.9.5`.
-   - `image_ref`: the canonical GHCR reference
-     `ghcr.io/linuxserver/<mod>:<tag>`. `lscr.io` is a vanity front for the same
-     GHCR images and is rejected by `tests/check_multi_version_pin_alignment.sh`
-     for `supported` rows and every `pre` runtime-baseline row.
-   - `compat_group`: an existing group covered by
-     `pins/library-compat-groups.tsv`.
-   - `status`: `supported` only after the remaining rows and review evidence
-     exist. Otherwise keep the row out of the rendered support window.
-   - `review_ref`: for Plex, exactly the pool-review `review_ref` used by the
-     matching approved rows in `pins/plex-pool-patch-reviews.tsv`; for Emby and
-     other non-Plex rows, a tracked detector-evidence pointer. Current Emby rows
-     use `pins/emby-detector-evidence.tsv`.
+1. Add the eight-column `pins/runtime-support.tsv` row. Use
+   `pending_pool_review` only while pool-site or review evidence is incomplete.
+   Use `shadow_eligible` only after every static detector, target, artifact,
+   ICU, pool-site, review, source-id, and SHA gate passes. Promote to
+   `supported` only after the shadow census and live RAW-prepare matcher check
+   pass.
+   Gate: `tests/check_multi_version_pin_alignment.sh` validates the row shape,
+   status, image, group, review reference, and source-id field.
+2. Derive version-owned detector rows and `pre target_sqlite` rows with
+   `docs/runtime-baseline-derivation.md`. Emby uses `-` in support column 8.
+   A changed Emby target path must pass the existing versioned path regex and
+   the smoke mount/load checks.
+   Gate: `tests/check_multi_version_pin_alignment.sh` validates detector and
+   pre-row completeness, while the first-init smoke validates the selected
+   target mount and loaded library.
+3. For Plex, derive one bundled source id per server. Prove exactly one
+   occurrence in PMS and bundled `libsqlite3.so` on every architecture and
+   equality across architectures. Write that 84-byte value in support column
+   8.
+   Gate: `tests/render_lsio_mod_baked_pins_test.sh` rejects a non-singleton PMS
+   source-id match, and `tests/check_multi_version_pin_alignment.sh` validates
+   the 84-byte source-id shape.
+4. If Plex ICU bytes change, run linked-soname, data-symbol, and export-fit
+   checks. Add exact version-owned `icu-runtime` rows whose image, path, group,
+   soname, and SHA equal their matching `pre plex_icu_linked:<soname>` rows.
+   Gate: `tests/check_multi_version_pin_alignment.sh` rejects any ICU and pre-row
+   disagreement.
+5. Derive each Plex pool site and record two independent approved reviews for
+   the exact tuple.
+   Gate: `tests/check_multi_version_pin_alignment.sh` validates site coverage
+   and the two-reviewer evidence for each active tuple.
+6. Render and stage the mod, then run the local gates. Run the shadow census
+   and live RAW matcher check before promotion. Record promotion evidence in
+   the commit that changes status to `supported`.
+   Gate: the verifier block below validates rendering, staging inputs, manifest
+   parsing, and selection; CI's mod smoke owns the shadow census and RAW matcher
+   check.
+7. To leave shadow mode or demote a server, remove the setting or change the
+   status and recreate the container. There is no in-place rollback.
+   Gate: `tests/lsio_mod_shadow_phase_test.sh` validates the disabled and
+   demoted paths, and the first-init smoke validates the recreated container.
 
-2. Add all required `pins/runtime-baselines.tsv` rows.
-   - Use `docs/runtime-baseline-derivation.md`; do not invent SHAs.
-   - Plex requires four curated detector roles per `(server_id, arch)`:
-     `plex_pms:pristine`, `plex_pms:patched`, `plex_scanner:pristine`, and
-     `plex_scanner:patched`.
-   - Do not add `plex_pms:source-id-patched` to
-     `pins/runtime-baselines.tsv`. Manifest rendering computes that fifth
-     runtime role from the verified pristine PMS bytes, curated pool sites, and
-     canonical `SQLITE_SOURCE_ID` pin.
-   - Emby requires two detector roles per `(server_id, arch)`: `emby_deps` and
-     `emby_dll`.
-   - Add the `pre target_sqlite` row for each `(server_id, arch)`.
-   - For Emby, add one `pins/emby-detector-evidence.tsv` row for every
-     `(server_id, arch, kind, path_role)` baseline tuple, where `kind` is
-     `detect` or `pre`:
-     `emby<TAB>server_id<TAB>arch<TAB>kind<TAB>path_role<TAB>image_ref<TAB>file_path<TAB>sha256<TAB>pins/runtime-baselines.tsv`.
-     Copy `image_ref` from `pins/runtime-support.tsv` and `file_path` plus
-     `sha256` from `pins/runtime-baselines.tsv` exactly.
-     `tests/check_multi_version_pin_alignment.sh` rejects missing, duplicate,
-     or mismatched rows in both directions.
-   - Plex also requires `pre plex_icu_linked:<soname>` rows for the three linked
-     ICU sonames and matching `icu-runtime` rows for each `(compat_group, arch,
-     soname)`.
-
-3. For Plex only, add Plex patch pool-site curation rows.
-   - Add `pins/plex-patch-pool-sites.tsv` rows for each supported binary and
-     arch.
-   - Add at least two distinct approved reviewer rows in
-     `pins/plex-pool-patch-reviews.tsv` for every exact site tuple.
-   - The `review_ref` in `pins/runtime-support.tsv` must match the review rows
-     for that `server_id`.
-   - Use `docs/plex-pool-patch-derivation.md` and
-     `docs/runtime-baseline-derivation.md`; do not copy or fork the derivation
-     method here.
-
-4. Confirm `pins/library-compat-groups.tsv` covers the selected group.
-   - The row must name the current `compat_group`, `mod`, build variant,
-     artifact stem, SQLite source guard, and a `smoke_server_id` that resolves to
-     a supported row in the same group.
-   - The current Plex patch phase requires exactly one Plex row and an 84-byte
-     `sqlite_source_id_guard`; adding another Plex group also requires making
-     that runtime lookup group-aware.
-   - For Plex groups, the row also owns ICU source version, source SHA-512, and
-     linked ICU sonames.
-
-Run the local verifier set before treating the version as supported:
+Run the local verifier set before treating the version as eligible for CI:
 
 ```bash
-bash tests/check_multi_version_pin_alignment.sh
-bash tests/check_multi_version_pin_alignment_negative_test.sh
-bash tests/render_lsio_mod_baked_pins_test.sh
-bash tests/manifest_parser_test.sh
-bash tests/selector_test.sh
-bash tests/selector_accessors_test.sh
+PATH=/opt/homebrew/bin:$PATH /opt/homebrew/bin/bash tests/check_multi_version_pin_alignment.sh
+PATH=/opt/homebrew/bin:$PATH /opt/homebrew/bin/bash tests/check_multi_version_pin_alignment_negative_test.sh
+PATH=/opt/homebrew/bin:$PATH /opt/homebrew/bin/bash tests/render_lsio_mod_baked_pins_test.sh
+PATH=/opt/homebrew/bin:$PATH /opt/homebrew/bin/bash tests/manifest_parser_test.sh
+PATH=/opt/homebrew/bin:$PATH /opt/homebrew/bin/bash tests/selector_test.sh
+PATH=/opt/homebrew/bin:$PATH /opt/homebrew/bin/bash tests/selector_accessors_test.sh
 ```
 
 ## Render And Stage A Local Mod
@@ -176,14 +156,9 @@ implementation, not a data-only edit.
 
 Current touch points:
 
-- `lsio-mods/shared/cont-init-fragments/manifest-parser.sh`:
-  `manifest_parser_valid_compat_group` hardcodes accepted runtime pairs.
 - `tools/lsio-mod/render-lsio-mod-baked-pins.sh`: Plex-flavor groups require
   updating the Plex ICU soname and `plex_icu_linked:*` role allowlists when the
   linked closure changes.
-- `lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-plexpatch/run`:
-  the staged source-id lookup currently accepts exactly one Plex compatibility
-  row and must select by group before a second Plex group can run.
 - `tests/check_multi_version_pin_alignment.sh`: required artifact-stem checks
   are hardcoded for the current groups.
 - `.github/workflows/sqlite-build.yml`: CI currently resolves

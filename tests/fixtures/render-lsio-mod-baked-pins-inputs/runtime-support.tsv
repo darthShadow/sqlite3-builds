@@ -1,5 +1,5 @@
-mod	server_id	image_ref	compat_group	status	review_ref	notes
-plex	plex-fixture	lscr.io/linuxserver/plex:fixture	icu69	supported	fixture-review	renderer fixture plex support row
-emby	emby-fixture	lscr.io/linuxserver/emby:fixture	generic	supported	fixture-review	renderer fixture emby support row
-emby	emby-fixture-alt-target	lscr.io/linuxserver/emby:fixture-alt-target	generic	supported	fixture-review	renderer fixture emby alternate target row
-emby	emby-fixture-generic2	lscr.io/linuxserver/emby:fixture-generic2	generic2	supported	fixture-review	renderer fixture emby second compatibility group row
+mod	server_id	image_ref	compat_group	status	review_ref	notes	bundled_sqlite_source_id
+plex	plex-fixture	lscr.io/linuxserver/plex:fixture	icu69	supported	fixture-review	renderer fixture plex support row	2022-09-29 15:55:41 a29f9949895322123f7c38fbe94c649a9d6e6c9cd0c3b41c96d694552f26b309
+emby	emby-fixture	lscr.io/linuxserver/emby:fixture	generic	supported	fixture-review	renderer fixture emby support row	-
+emby	emby-fixture-alt-target	lscr.io/linuxserver/emby:fixture-alt-target	generic	shadow_eligible	fixture-review	renderer fixture emby alternate target row	-
+emby	emby-fixture-generic2	lscr.io/linuxserver/emby:fixture-generic2	generic2	supported	fixture-review	renderer fixture emby second compatibility group row	-

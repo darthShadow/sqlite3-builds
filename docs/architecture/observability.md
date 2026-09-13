@@ -60,6 +60,20 @@ rewriting. Plex modes are `fts+tag_type`, `guid+like-null`,
 `fanout+links_search`, `fanout+resume_simple`, `fanout+similar`,
 `dashboard+episodes_latest`, `dashboard+movies_latest`, and
 `dashboard+mixed_latest`. No compatibility alias exists for the Episodes mode.
+
+Shadow mode emits `rewrite_shadowed` after a candidate matches and verifies but
+before the wrapper finalizes it and retries original SQL.
+`rewrite_shadowed` uses the same per-connection/per-mode first, new-correlation, and every-1024th sampler as `rewrite_applied`.
+It carries the same `source_corr`, `corr`, `source_sql`, and rewritten `sql`
+fields. A full or unavailable correlation set falls back to
+first/every-1024th sampling, and missing connection state suppresses the record.
+`SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1` removes source and rewritten SQL from both applied and shadow records.
+
+Each process with literal `SQLITE3_DISABLE_SHADOW_MODE=0` emits one
+`observability event=rewrite_shadow_mode state=on` announcement when
+observability is enabled. `SQLITE3_DISABLE_OBSERVABILITY=1` suppresses the
+announcement and every shadow record without enabling rewrite application. A
+census with observability disabled is empty and cannot support promotion.
 Each dashboard family logs `capture_miss`
 only after its own Type discriminator; valid sibling traffic is an unlogged
 clean miss. The capture-gated fan-out modes are `fanout+people`, after its

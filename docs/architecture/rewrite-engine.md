@@ -244,8 +244,24 @@ present-but-wrong `sqlite_stat1` rows that optimize leaves unchanged.
 RCA: sampled `sqlite_stat1` created by `analysis_limit=1024` can record a
 limit+1 fan-out artifact such as `1025` and mis-drive the Plex user prefix
 tag-search into a tight `fts4_tag_titles_icu_segdir` per-row loop. The spin was
-observed on SQLite 3.53.2; the current 3.53.3 pin does not fix it. Accurate
+observed on SQLite 3.53.2; testing recorded on 2026-07-06 found that SQLite
+3.53.3 did not fix it. Later pins are untested for this case. Accurate
 `analysis_limit=0` stats flip the plan to the FTS-driver shape.
+
+## Shadow Mode
+
+Literal `SQLITE3_DISABLE_SHADOW_MODE=0` changes the common commit step after a
+rewrite candidate has matched, prepared, and passed every family-specific
+verification. The Plex path has one common commit point in
+`plex_fts_rewrite_prepare`. Emby has one commit point for slow/dashboard and
+fan-out candidates and one for the FTS candidate in `emby_fts_rewrite_prepare`.
+
+At either commit point, shadow mode logs sampled `rewrite_shadowed`, finalizes
+the verified candidate, and calls the existing retry helper to prepare original
+SQL once. It never executes the rewritten statement. Family enable controls,
+target checks, index checks, result metadata checks, bind checks, and tail
+checks remain unchanged. PRAGMA injection and runtime optimize keep their own
+controls and behavior.
 
 ## Plex FTS Prefix Rewrite
 

@@ -1698,6 +1698,15 @@ static int plex_prepare_rewritten_sql(
         );
     }
 
+    if (obs_rewrite_shadow_enabled()) {
+        obs_log_rewrite_shadowed(
+            mode, db, zSql, scan_len, rewritten, scan_out_len
+        );
+        free(rewritten);
+        return plex_retry_original_after_rewrite_failure(
+            kind, db, zSql, nByte, prepFlags, ppStmt, pzTail
+        );
+    }
     plex_log_rewrite_applied(
         db, zSql, scan_len, rewritten, scan_out_len, mode
     );

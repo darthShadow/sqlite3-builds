@@ -206,21 +206,40 @@ lookup_runtime_sha() {
 }
 
 lookup_icu_runtime_sha() {
-  local compat_group="$1"
+  local server_id="$1"
   local arch="$2"
   local soname="$3"
+  local compat_group="$4"
 
   awk -F '\t' \
-    -v compat_group="$compat_group" \
+    -v server_id="$server_id" \
     -v arch="$arch" \
     -v soname="$soname" \
+    -v compat_group="$compat_group" \
     '
-      $1 == "icu-runtime" &&
-      $4 == arch &&
-      $9 == compat_group &&
-      $10 == "linked" &&
-      $11 == soname {
-        print $12
+      $1 == "pre" && $2 == "plex" && $3 == server_id && $4 == arch &&
+      $5 == "plex_icu_linked:" soname {
+        pre_count++
+        pre_image = $6
+        pre_path = $8
+        pre_sha = $12
+      }
+      $1 == "icu-runtime" && $2 == "plex" && $3 == server_id &&
+      $4 == arch && $10 == "linked" && $11 == soname {
+        runtime_count++
+        runtime_image = $6
+        runtime_path = $8
+        runtime_group = $9
+        runtime_sha = $12
+      }
+      END {
+        if (pre_count != 1 || runtime_count != 1 || runtime_group != compat_group ||
+            runtime_image != pre_image || runtime_path != pre_path ||
+            runtime_sha != pre_sha) {
+          printf "STOP: ICU ownership mismatch for %s %s %s\n", server_id, arch, soname > "/dev/stderr"
+          exit 1
+        }
+        print runtime_sha
       }
     ' pins/runtime-baselines.tsv
 }
@@ -326,12 +345,38 @@ Rules:
   recorded `sha256`.
 - For any Plex `pre plex_icu_linked:<soname>` row, the extracted file SHA must
   equal both the `pre` row and the matching `icu-runtime` row for that
-  `compat_group`, `arch`, and `soname`.
+  `server_id`, `arch`, and `soname`. The image, path, group, soname, and SHA
+  must match the selected version's support and pre rows.
 - For any Plex pristine detector binary, the extracted file SHA must equal the
   matching `detect ...:pristine` row and the `baseline_sha256` recorded in
   `pins/plex-patch-pool-sites.tsv`.
 - On any mismatch, STOP. Do not trust the image, do not derive a patched
   detector SHA, and do not update tracked pins from that source.
+
+## Bundled SQLite Source ID
+
+For each Plex server and architecture, inspect both PMS and its bundled
+`libsqlite3.so` with:
+
+```bash
+LC_ALL=C grep -aoE '[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9a-f]{64}' "$pms_path"
+```
+
+Run the same command with the bundled library path. Require one distinct
+84-byte value, exactly one occurrence in PMS, and exactly one occurrence in
+the bundled library for every architecture. Require equality across all
+architectures for the server before writing `bundled_sqlite_source_id` in
+support column 8. Emby writes `-`.
+
+The selected `source-id|1` manifest row copies this server-owned OLD value and
+the decoded build `SQLITE_SOURCE_ID` NEW value. Runtime Plex patching reads both
+values from that row.
+
+For `supported` and `shadow_eligible` Plex rows, require ICU equality against
+the version-owned rows and verify the runtime fit before activation. The linked
+soname set must match exactly, the data library must export `icudt69l`, and the
+renamed API must export `u_getVersion_69_plex`. Pending and unsupported Plex
+rows may retain `pre` evidence but own no active `icu-runtime` rows.
 
 ## Plex Patched Detector Derivation
 
@@ -525,7 +570,7 @@ every pool site post-patch and the one 84-byte source id changed from OLD to
 NEW. Its detector path is the same PMS path used by `plex_pms:pristine` and
 `plex_pms:patched`.
 
-`tools/ci/mod-bake-smoke.sh` pulls each supported full
+`tools/ci/mod-bake-smoke.sh` pulls each supported or shadow-eligible full
 `ghcr.io/linuxserver/plex:<version>` image and exports the PMS path from that
 image to a host scratch file before invoking the renderer. The renderer accepts
 that file through `--plex-pms-pristine SERVER_ID:ARCH:PATH`. The LSIO base image
@@ -538,8 +583,8 @@ The renderer applies these gates in order:
    `plex_pms:pristine` SHA.
 3. Require the pool-site baseline SHA to bind to that same pristine detector and
    require the existing two-review site gates.
-4. Read the 84-byte OLD id from `pins/library-compat-groups.tsv` and decode the
-   84-byte NEW id from canonical `SQLITE_SOURCE_ID` in `pins/versions.env`;
+4. Read the selected server's 84-byte OLD id from support column 8 and decode
+   the 84-byte NEW id from canonical `SQLITE_SOURCE_ID` in `pins/versions.env`;
    require one OLD and zero NEW matches in the pristine input.
 5. Call `plex_patch_populate_pms_tmp` so the build-time output uses the same pool
    and source-id byte transform as runtime.
@@ -562,15 +607,15 @@ Read the source ids from their runtime authorities and require exact lengths:
 ```bash
 source_id_old="$(awk -F '\t' '
   NR == 1 {
-    for (i = 1; i <= NF; i++) if ($i == "sqlite_source_id_guard") guard_col = i
+    for (i = 1; i <= NF; i++) if ($i == "bundled_sqlite_source_id") source_id_col = i
     next
   }
-  $2 == "plex" { source_id = $guard_col; plex_rows++ }
+  $1 == "plex" && $2 == server_id { source_id = $source_id_col; plex_rows++ }
   END {
-    if (guard_col > 0 && plex_rows == 1 && length(source_id) == 84) print source_id
+    if (source_id_col > 0 && plex_rows == 1 && length(source_id) == 84) print source_id
     else exit 1
   }
-' pins/library-compat-groups.tsv)" || {
+' server_id="$server_id" pins/runtime-support.tsv)" || {
   printf 'STOP: invalid OLD Plex source id\n' >&2
   exit 1
 }
@@ -689,12 +734,16 @@ The required production render-input set is:
 | `plex-1.43.2` | `linux-x86_64-v2` | `--plex-pms-pristine` |
 | `plex-1.43.2` | `linux-x86_64-v3` | `--plex-pms-pristine` |
 | `plex-1.43.2` | `linux-arm64` | `--plex-pms-pristine` |
+| `plex-1.43.4` | `linux-x86_64-v2` | `--plex-pms-pristine` |
+| `plex-1.43.4` | `linux-x86_64-v3` | `--plex-pms-pristine` |
+| `plex-1.43.4` | `linux-arm64` | `--plex-pms-pristine` |
 
-These six pristine PMS inputs are supplied from the two pulled full Plex images
+These nine pristine PMS inputs are supplied from the three pulled full Plex images
 by the amd64 and arm64 bake-smoke jobs. The renderer fails closed when any input
 is absent or does not match its curated pristine baseline. Test fixtures create
 real byte inputs and independently construct the expected final bytes; they do
 not curate the derived role.
+Both supported and shadow-eligible rows enter this production input set.
 
 At runtime, `plex_patch_apply_pms` accepts either pristine pool bytes verified
 against `expected_pre_sha` or pool-patched bytes verified against

@@ -10,12 +10,26 @@ arch_suffix=$2
 run_id=$3
 generic_artifact_dir=$4
 sqlite_version_dotted=$5
+server_id=$6
+support_status=${7:-supported}
+
+case "$support_status" in
+  supported|shadow_eligible) ;;
+  *) echo "FATAL: unsupported runtime-support status: $support_status" >&2; exit 1 ;;
+esac
+shadow_env=()
+if [ "$support_status" = "shadow_eligible" ]; then
+  shadow_env=(-e SQLITE3_DISABLE_SHADOW_MODE=0)
+fi
 
 GENERIC_ARTIFACT_DIR_ABS="$(realpath "$generic_artifact_dir")"
 if [ ! -f "$GENERIC_ARTIFACT_DIR_ABS/libsqlite3.so" ]; then
   echo "FATAL: missing extracted generic library at $GENERIC_ARTIFACT_DIR_ABS/libsqlite3.so"
   exit 1
 fi
+RUNTIME_BASELINES="${script_dir}/../../pins/runtime-baselines.tsv"
+EMBY_TARGET_SQLITE="$(resolve_emby_target_sqlite "$RUNTIME_BASELINES" "$server_id" "$arch_suffix" "$emby_img")" || exit 1
+assert_emby_target_exists_in_image "$emby_img" "$EMBY_TARGET_SQLITE" || exit 1
 
 EMBY_CONFIG_DIR="$(mktemp -d)"
 EMBY_CONTAINER="emby-obs-off-smoke-${run_id}-${arch_suffix}"
@@ -26,9 +40,10 @@ docker run --detach \
   --name "$EMBY_CONTAINER" \
   -e PUID=1000 \
   -e PGID=1000 \
+  "${shadow_env[@]}" \
   -e SQLITE3_DISABLE_OBSERVABILITY=1 \
   --mount "type=bind,src=${EMBY_CONFIG_DIR},dst=/config" \
-  --mount "type=bind,src=${GENERIC_ARTIFACT_DIR_ABS}/libsqlite3.so,dst=/app/emby/lib/libsqlite3.so.3.49.2,readonly" \
+  --mount "type=bind,src=${GENERIC_ARTIFACT_DIR_ABS}/libsqlite3.so,dst=${EMBY_TARGET_SQLITE},readonly" \
   --network host \
   "$emby_img"
 
@@ -48,6 +63,7 @@ if [ -z "$sqlite_version_line" ]; then
   exit 1
 fi
 
+assert_emby_loaded_artifact "$EMBY_CONTAINER" "$EMBY_TARGET_SQLITE" "$GENERIC_ARTIFACT_DIR_ABS/libsqlite3.so" || exit 1
 assert_emby_sqlite_version "$sqlite_version_line" "$sqlite_version_dotted" || exit 1
 
 docker stop "$EMBY_CONTAINER" >/dev/null 2>&1 || true

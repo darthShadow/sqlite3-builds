@@ -71,7 +71,11 @@ static int cmp_u64(const void *a, const void *b) {
     return (av > bv) - (av < bv);
 }
 
-static void configure_env(const char *rewrite_value, int observability_enabled) {
+static void configure_env(
+    const char *rewrite_value,
+    int observability_enabled,
+    const char *shadow
+) {
     if (setenv("SQLITE3_DISABLE_AUTOPRAGMA", "1", 1) != 0) failf("setenv AUTOPRAGMA failed");
     if (setenv("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1", 1) != 0) failf("setenv RUNTIME failed");
     if (observability_enabled) {
@@ -91,6 +95,11 @@ static void configure_env(const char *rewrite_value, int observability_enabled) 
         }
     } else if (unsetenv("SQLITE3_DISABLE_PLEX_FTS_REWRITE") != 0) {
         failf("unsetenv REWRITE failed");
+    }
+    if (shadow) {
+        if (setenv("SQLITE3_DISABLE_SHADOW_MODE", shadow, 1) != 0) failf("setenv SHADOW failed");
+    } else if (unsetenv("SQLITE3_DISABLE_SHADOW_MODE") != 0) {
+        failf("unsetenv SHADOW failed");
     }
 }
 
@@ -248,6 +257,7 @@ static int child_case(
     const char *label,
     const char *rewrite_value,
     int observability_enabled,
+    const char *shadow,
     const char *basename,
     bench_work work,
     int seed,
@@ -259,7 +269,7 @@ static int child_case(
     bench_stats baseline;
     bench_stats target;
 
-    configure_env(rewrite_value, observability_enabled);
+    configure_env(rewrite_value, observability_enabled, shadow);
     make_temp_dir();
     temp_path(path, sizeof(path), basename);
     unlink(path);
@@ -282,6 +292,7 @@ static void run_child(
     const char *label,
     const char *rewrite_value,
     int observability_enabled,
+    const char *shadow,
     const char *basename,
     bench_work work,
     int seed,
@@ -292,7 +303,7 @@ static void run_child(
     if (pid < 0) failf("fork(%s) failed: %s", label, strerror(errno));
     if (pid == 0) {
         _exit(child_case(
-            label, rewrite_value, observability_enabled,
+            label, rewrite_value, observability_enabled, shadow,
             basename, work, seed, assertion
         ));
     }
@@ -301,17 +312,18 @@ static void run_child(
 }
 
 int main(void) {
-    run_child("default-nontarget-select", NULL, 0, "library.db", WORK_PREPARE_SELECT, 0,
+    run_child("default-nontarget-select", NULL, 0, NULL, "library.db", WORK_PREPARE_SELECT, 0,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-nontarget-select", "0", 0, "library.db", WORK_PREPARE_SELECT, 0,
+    run_child("enabled-nontarget-select", "0", 0, NULL, "library.db", WORK_PREPARE_SELECT, 0,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-plex-miss", "0", 0, "com.plexapp.plugins.library.db", WORK_PREPARE_SELECT, 1,
+    run_child("enabled-plex-miss", "0", 0, NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_SELECT, 1,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-plex-observable-repeated-miss", "1", 1,
+    run_child("enabled-plex-observable-repeated-miss", "1", 1, NULL,
               "com.plexapp.plugins.library.db", WORK_PREPARE_CAPTURE_MISS, 1,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-plex-match", "0", 0, "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
-    run_child("enabled-plex-exec-miss", "0", 0, "com.plexapp.plugins.library.db", WORK_EXEC_PRAGMA, 1, ASSERT_NONE);
+    run_child("enabled-plex-match", "0", 0, NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
+    run_child("enabled-plex-exec-miss", "0", 0, NULL, "com.plexapp.plugins.library.db", WORK_EXEC_PRAGMA, 1, ASSERT_NONE);
+    run_child("shadow-enabled-match", "0", 0, "0", "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
     printf("plex fts rewrite prepare bench completed\n");
     return 0;
 }

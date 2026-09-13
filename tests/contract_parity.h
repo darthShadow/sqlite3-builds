@@ -76,6 +76,7 @@ static void contract_parity_require_min_rows(
     void *bind_ctx,
     contract_parity_row_exception_fn row_exception,
     void *exception_ctx,
+    int shadow_expects_original_sql,
     int minimum_rows
 ) {
     sqlite3_stmt *vendor = NULL;
@@ -99,9 +100,16 @@ static void contract_parity_require_min_rows(
               saved_vendor_sql ? saved_vendor_sql : "(null)", vendor_sql);
     }
     /* C6: a silent matcher miss must never turn parity into vendor-vs-vendor. */
-    if (!saved_candidate_sql || strcmp(saved_candidate_sql, candidate_source_sql) == 0) {
+    if (!shadow_expects_original_sql &&
+        (!saved_candidate_sql || strcmp(saved_candidate_sql, candidate_source_sql) == 0)) {
         failf("FAIL [%s/rewrite-fired]: candidate SQL did not change: \"%s\"", label,
               saved_candidate_sql ? saved_candidate_sql : "(null)");
+    }
+    if (shadow_expects_original_sql &&
+        (!saved_candidate_sql || strcmp(saved_candidate_sql, candidate_source_sql) != 0)) {
+        failf("FAIL [%s/shadow-original-sql]: got=\"%s\" want=\"%s\"", label,
+              saved_candidate_sql ? saved_candidate_sql : "(null)",
+              candidate_source_sql);
     }
     if (expected_candidate_sql && strcmp(saved_candidate_sql, expected_candidate_sql) != 0) {
         failf("FAIL [%s/candidate-sql]: got=\"%s\" want=\"%s\"", label,
@@ -235,7 +243,7 @@ static void contract_parity_require(
     contract_parity_require_min_rows(
         vendor_db, candidate_db, prepare, label, vendor_sql,
         candidate_source_sql, expected_candidate_sql, bind, bind_ctx,
-        row_exception, exception_ctx, 1
+        row_exception, exception_ctx, 0, 1
     );
 }
 

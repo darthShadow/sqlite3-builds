@@ -103,6 +103,20 @@ Project-specific guidance:
   per-connection sampler state cannot be allocated or registered, known-mode
   `rewrite_applied` and STMT diagnostics are skipped; sampler failure never
   increases output. This sampling knob never enables STMT trace by itself.
+  Keep `SQLITE3_DISABLE_SHADOW_MODE` opt-in: literal `0` enables shadow mode; unset, empty,
+  literal `1`, and every other value disable it. An enabled rewrite family
+  still matches and verifies its candidate, then emits sampled
+  `rewrite_shadowed`, finalizes the candidate, and prepares original SQL at the
+  shared Plex commit point or either Emby commit point. Shadow records use the
+  applied sampler and SQL-text privacy control. Family controls, PRAGMA
+  injection, runtime optimize, slow-query tracking, and STMT trace retain their
+  own semantics. A `shadow_eligible` mod tuple installs only with literal `0`.
+  A `supported` tuple overrides literal `0` to `1` in the s6 container
+  environment before services; override failure leaves rewrites off. Disabled
+  observability produces no census and cannot support promotion. Shadow mode
+  bypasses no detector, target, artifact, ICU, pool-site, review, source-id, or
+  SHA gate. Leaving shadow mode or demoting a tuple requires container
+  recreation.
   Keep Emby FTS rewrite (`SQLITE3_DISABLE_EMBY_FTS_REWRITE`) opt-out (default-on
   in the Emby build): literal `1` disables; unset, literal `0`, and every other
   value enable. Keep Emby fan-out rewrite

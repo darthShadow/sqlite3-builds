@@ -1,295 +1,169 @@
 # Baked Pins Schema
 
-This is the durable current-state contract for schema v3 `baked-pins.txt`.
-Runtime code is authoritative. Scratch design notes are intent only when they
-match the cited code.
+`baked-pins.txt` is the complete runtime authority for LSIO mod selection,
+artifact verification, target baselines, Plex ICU verification, Plex binary
+patching, and source-id patching. The current format is version 4.
 
 ## Source Files
 
-| Surface | Authority |
-|---|---|
-| Runtime schema validator | `lsio-mods/shared/cont-init-fragments/manifest-parser.sh:423-902` |
-| Manifest row rendering and curation gates | `tools/lsio-mod/render-lsio-mod-baked-pins.sh:181-669` |
-| Runtime selector semantics | `lsio-mods/shared/cont-init-fragments/selector.sh:50-198` |
-| Checked-in curation inputs | `pins/runtime-support.tsv:1-5`, `pins/library-compat-groups.tsv:1-3`, `pins/runtime-baselines.tsv:1-76`, `pins/plex-patch-pool-sites.tsv:1-19`, `pins/plex-pool-patch-reviews.tsv:1-37` |
-| Retired scalar-pin guard | `tests/check_pin_alignment.sh:156-173` |
+The renderer consumes checked-in curation from `pins/runtime-support.tsv`,
+`pins/library-compat-groups.tsv`, `pins/runtime-baselines.tsv`,
+`pins/plex-patch-pool-sites.tsv`, and `pins/plex-pool-patch-reviews.tsv`.
+`tools/lsio-mod/render-lsio-mod-baked-pins.sh` validates those inputs and emits
+the manifest. `tools/lsio-mod/stage-lsio-mod.sh` stages the manifest and the
+selected artifacts. Runtime scripts read no source pin file.
 
-## Schema V3 Rows
+Published version-3 manifests remain isolated in old image layers. The
+current parser rejects them and does not translate them at runtime.
 
-`baked-pins.txt` is pipe-delimited. Field count is computed from pipe count, and
-each row kind has a fixed arity in the validator switch
-(`manifest-parser.sh:14-19`, `manifest-parser.sh:492-508`).
+## Schema V4 Rows
 
-| Kind | Arity | Fields | Semantics |
-|---|---:|---|---|
-| `meta` | 6 | `meta`, schema version, `release_tag`, release tag, `generated_at`, generated timestamp | Exactly one schema marker. The only accepted marker shape is version `3`, key `release_tag`, and value key `generated_at` (`manifest-parser.sh:526-539`, `manifest-parser.sh:780-783`; rendered at `render-lsio-mod-baked-pins.sh:633-635`). |
-| `detect` | 8 | `detect`, row version, mod, server id, arch, detector role, file path, file SHA-256 | Server identity evidence. Valid row version is `1`; mods are `plex` or `emby`; arch is one of `linux-x86_64-v2`, `linux-x86_64-v3`, `linux-arm64`; roles are the fixed per-mod detect roles (`manifest-parser.sh:59-95`, `manifest-parser.sh:542-572`). |
-| `artifact` | 9 | `artifact`, row version, mod, server id, arch, compat group, artifact relpath, target path, artifact SHA-256 | Replacement library selected for a supported tuple. Valid row version is `1`; compat groups are currently hardcoded to `plex|icu69` and `emby|generic` at runtime, plus fixture-only `emby|generic2` when enabled (`manifest-parser.sh:73-85`, `manifest-parser.sh:574-623`). |
-| `pre` | 10 | `pre`, row version, mod, server id, arch, path role, image ref, image digest, file path, file SHA-256 | Runtime pre-swap provenance and guards. Valid row version is `2`; roles are `target_sqlite` for both mods and the three Plex linked ICU roles (`manifest-parser.sh:98-110`, `manifest-parser.sh:625-682`; rendered at `render-lsio-mod-baked-pins.sh:590-605`). |
-| `pool-site` | 11 | `pool-site`, row version, `plex`, server id, arch, binary path, label, offset, write seek, original 16-byte hex context, patched 16-byte hex context | Plex byte patch site data. Valid row version is `1`; rows are Plex-only, use decimal offsets, and must describe exactly one byte change inside the 16-byte context (`manifest-parser.sh:684-739`). |
-| `unsupported` | 7 | `unsupported`, row version, mod, server id, arch, compat group, reason | Local/offline explanation for a tuple without an artifact. Valid row version is `1`; reason must start with `local-offline-`; a matching artifact row is mutually exclusive (`manifest-parser.sh:741-776`, `manifest-parser.sh:785-789`). |
+The first non-comment row is the sole metadata row. Every value is a literal
+pipe-delimited field; empty fields are invalid.
 
-Field rules:
+| Kind | Arity | Version | Added/Changed Contract |
+|---|---:|---:|---|
+| `meta` | 6 | 4 | Sole schema marker. |
+| `detect` | 8 | 1 | Unchanged. |
+| `artifact` | 10 | 2 | Field 10 is supported/shadow eligible. |
+| `pre` | 10 | 2 | Unchanged; only field 8 may be `-`. |
+| `pool-site` | 11 | 1 | Unchanged. |
+| `source-id` | 7 | 1 | Plex server/arch OLD/NEW, exact 84 bytes. |
+| `unsupported` | 7 | 1 | Unchanged local/offline row. |
 
-- Empty fields are rejected: leading pipe, trailing pipe, or doubled pipe
-  (`manifest-parser.sh:511-516`). Renderer input TSVs also reject empty required
-  fields before rendering (`render-lsio-mod-baked-pins.sh:123-130`).
-- The `-` sentinel is accepted only as field index 7 in `pre`, which is
-  `pre.image_digest`; any other `-` field is rejected by the manifest validator
-  (`manifest-parser.sh:518-524`). In curation input, `-` appears in non-rendered
-  placeholder columns such as detector rows in `pins/runtime-baselines.tsv:2-6`.
-- SHA-256 fields are exactly 64 hex characters
-  (`manifest-parser.sh:21-23`, `manifest-parser.sh:554-556`,
-  `manifest-parser.sh:587-589`, `manifest-parser.sh:643-645`).
-- Pool-site hex contexts are exactly 32 hex characters, representing 16 bytes
-  (`manifest-parser.sh:25-27`, `manifest-parser.sh:718-720`).
-- Pool-site `offset` and `write_seek` are unsigned decimal strings with no
-  leading zero when multi-digit; `write_seek - offset` must be in `0..15`
-  (`manifest-parser.sh:699-717`).
-- `original_hex` and `patched_hex` must differ at exactly the byte selected by
-  `write_seek - offset` (`manifest-parser.sh:41-57`,
-  `manifest-parser.sh:722-724`).
+```text
+meta|4|release_tag|<tag>|generated_at|<iso8601-utc>
+detect|1|<mod>|<server_id>|<arch>|<path_role>|<file_path>|<sha256>
+artifact|2|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>|<support_status>
+pre|2|<mod>|<server_id>|<arch>|<path_role>|<image_ref>|<image_digest>|<file_path>|<sha256>
+pool-site|1|plex|<server_id>|<arch>|<binary_path>|<label>|<offset>|<write_seek>|<original_hex>|<patched_hex>
+source-id|1|plex|<server_id>|<arch>|<old_source_id>|<new_source_id>
+unsupported|1|<mod>|<server_id>|<arch>|<compat_group>|<reason>
+```
+
+The parser accepts `plex` and `emby`. Runtime architectures are
+`linux-x86_64-v2`, `linux-x86_64-v3`, and `linux-arm64`. A compatibility group
+matches `[A-Za-z0-9][A-Za-z0-9._-]*`; examples include `generic2`,
+`future.group-3`, and `a_b`. Curation and build validation permit one group per
+mod. A second group requires build-variant, artifact, workflow, and smoke-lane
+work before it can enter production data.
 
 ## Validator Reject List
 
-`validate_baked_pins_schema` fails closed on the following conditions.
+`manifest_parser_validate` rejects these conditions before selection or
+mutation:
 
-| Group | Reject condition | Evidence |
-|---|---|---|
-| Manifest presence | Manifest path is unset or missing. | `manifest-parser.sh:423-429` |
-| Legacy rows | Legacy `current`, `pool-pre`, schema-v2 `version|2`, and `managed_window` rows are rejected. | `manifest-parser.sh:468-490` |
-| Kind and arity | Row kind is not one of the six schema v3 kinds; row field count differs from the kind arity. | `manifest-parser.sh:492-508` |
-| Field shape | Any empty field is rejected. | `manifest-parser.sh:511-516` |
-| Sentinel scope | `-` outside `pre.image_digest` is rejected. | `manifest-parser.sh:518-524` |
-| Meta | The meta row is not exactly schema `3` with `release_tag` and `generated_at`; meta is duplicated; or no meta row exists. | `manifest-parser.sh:526-539`, `manifest-parser.sh:780-783` |
-| Detect fields | Detect row version, mod, arch, or role is invalid. | `manifest-parser.sh:87-95`, `manifest-parser.sh:542-553` |
-| Detect SHA | Detect SHA is not 64 hex. | `manifest-parser.sh:554-556` |
-| Detect key | Duplicate detect row key for `(mod, server_id, arch, role)`. | `manifest-parser.sh:558-563` |
-| Artifact fields | Artifact row version, mod, arch, or compat group is invalid. | `manifest-parser.sh:73-85`, `manifest-parser.sh:574-586` |
-| Artifact SHA | Artifact SHA is not 64 hex. | `manifest-parser.sh:587-589` |
-| Plex artifact target | Plex artifact target path is not exactly `/usr/lib/plexmediaserver/lib/libsqlite3.so`. | `manifest-parser.sh:591-594` |
-| Emby artifact target | Emby artifact target is `/app/emby/lib/libsqlite3.so` or does not match the concrete versioned-file regex. | `manifest-parser.sh:112-114`, `manifest-parser.sh:595-604` |
-| Artifact key | Duplicate artifact row key for `(mod, server_id, arch, compat_group)`. | `manifest-parser.sh:605-610` |
-| Artifact coverage group | One `(mod, server_id, arch)` tuple names more than one compat group across artifact or unsupported rows. | `manifest-parser.sh:616-621`, `manifest-parser.sh:770-774` |
-| Pre fields | Pre row version, mod, arch, or path role is invalid. | `manifest-parser.sh:98-110`, `manifest-parser.sh:625-638` |
-| Pre image data | `image_ref` or `image_digest` is empty. | `manifest-parser.sh:639-642` |
-| Pre SHA | Pre SHA is not 64 hex. | `manifest-parser.sh:643-645` |
-| Pre target path | Plex `target_sqlite` path is not the Plex target; Emby `target_sqlite` is the unversioned alias or does not match the concrete versioned-file regex. | `manifest-parser.sh:647-661` |
-| Plex ICU pre path | Plex ICU `pre` row file path is not `/usr/lib/plexmediaserver/lib/<required-soname>`. | `manifest-parser.sh:663-669` |
-| Pre key | Duplicate pre row key for `(mod, server_id, arch, role)`. | `manifest-parser.sh:671-676` |
-| Pool-site fields | Pool-site row version is not `1`, mod is not `plex`, or arch is invalid. | `manifest-parser.sh:684-698` |
-| Pool-site offsets | Offset or write seek is not decimal; either has a leading zero; write seek is before offset; or `write_seek - offset` is outside `0..15`. | `manifest-parser.sh:699-717` |
-| Pool-site hex | Original or patched context is not 32 hex. | `manifest-parser.sh:718-720` |
-| Pool-site byte diff | Patched context does not differ from original at exactly the write byte. | `manifest-parser.sh:41-57`, `manifest-parser.sh:722-724` |
-| Pool-site key | Duplicate pool-site key for `(server_id, arch, binary_path, label, offset)`. | `manifest-parser.sh:726-731` |
-| Unsupported fields | Unsupported row version, mod, arch, or compat group is invalid. | `manifest-parser.sh:741-751` |
-| Unsupported reason | Unsupported reason does not start with `local-offline-`. | `manifest-parser.sh:752-758` |
-| Unsupported key | Duplicate unsupported row key for `(mod, server_id, arch, compat_group)`. | `manifest-parser.sh:759-764` |
-| Unsupported/artifact exclusion | A tuple has both `unsupported` and `artifact` rows for the same compat group. | `manifest-parser.sh:785-789` |
-| Emby detector coverage | Any Emby tuple lacks exactly one `emby_deps` and one `emby_dll` detect row. | `manifest-parser.sh:792-801` |
-| Plex detector coverage | Any Plex tuple lacks exactly one `plex_pms:pristine`, `plex_pms:patched`, `plex_pms:source-id-patched`, `plex_scanner:pristine`, and `plex_scanner:patched` detect row. | `manifest-parser.sh:802-809` |
-| Plex detector path conflict | The three PMS state rows use different file paths, or the two Scanner state rows use different file paths. | `manifest-parser.sh:811-821` |
-| Tuple mod guard | A collected tuple has an invalid mod while post-loop detector coverage is checked. | `manifest-parser.sh:820-823` |
-| Duplicate canonical detector set | Two server ids for the same mod and arch have the same complete detector SHA set. | `manifest-parser.sh:825-831` |
-| Missing artifact or unsupported row | A tuple has no compat group, or lacks both the expected artifact row and matching unsupported row. | `manifest-parser.sh:834-848` |
-| Artifact file | Artifact relpath is not `artifacts/<arch>/<compat_group>/libsqlite3.so`, the file is absent, or its SHA mismatches the row. | `manifest-parser.sh:851-863` |
-| Missing pre target | Artifact target path has no matching `pre target_sqlite` row. | `manifest-parser.sh:864-867` |
-| Missing Plex ICU pre | Plex tuple lacks one of the three linked ICU `pre` rows. | `manifest-parser.sh:870-881` |
-| Missing Plex pool sites | Plex tuple lacks pool-site rows for either pristine PMS or pristine Scanner detector path. | `manifest-parser.sh:883-888` |
-| Pool-site detector binding | Pool-site binary path is not one of the tuple's pristine Plex detector paths. | `manifest-parser.sh:891-898` |
+- missing, unreadable, empty, or oversized manifests; CR bytes; invalid UTF-8;
+  blank data fields; leading or trailing whitespace; tabs; control bytes; and
+  non-comment text outside the row grammar;
+- no metadata row, duplicate metadata, metadata after data, a version other
+  than 4, an invalid release tag, or an invalid UTC generation timestamp;
+- an unknown row kind, wrong row version, wrong arity, invalid mod,
+  architecture, role, status, path, SHA, hex, decimal, or compatibility group;
+- duplicate row keys, duplicate detector roles, incomplete detector sets,
+  detector path disagreement, missing target baselines, and unsupported rows
+  that collide with artifacts;
+- absolute or escaping artifact paths, artifact paths outside
+  `artifacts/<arch>/<compat_group>/libsqlite3.so`, target-path mismatches, and
+  artifact files that are missing, non-regular, symlinks, or SHA-mismatched;
+- `-` outside `pre` field 8, or a non-`-` Emby image digest where the selected
+  render has no digest evidence;
+- Plex artifacts without exactly one `source-id` row, source-id rows for Emby
+  or without a Plex artifact, malformed or equal OLD/NEW ids, duplicate tuples,
+  or more than one NEW id across a manifest;
+- missing Plex detector roles, pool-site rows without matching binaries,
+  duplicate labels, offset/write-seek errors, unequal or malformed byte
+  contexts, and incomplete pool-site coverage; and
+- missing or mismatched active Plex ICU rows, wrong image/path/group/soname/SHA
+  ownership, or a selected artifact that lacks detector, target, artifact, ICU,
+  pool-site, review, source-id, or file closure.
+
+Artifact version 1 and nine-field artifact rows are invalid. Artifact status is
+closed to `supported` and `shadow_eligible`; `pending_pool_review`,
+`unsupported`, `shadow`, and `shadowed` are invalid in an artifact row.
 
 ## Artifact and Compatibility Keying
 
-Runtime artifact rows include `mod`, `server_id`, `arch`, and `compat_group`, but
-the staged replacement library file is keyed by `(compat_group, arch)`, with the
-mod implied by the compat group. The renderer accepts artifacts as
-`ARCH:COMPAT_GROUP:NAME:PATH:TARGET_PATH`, stores artifact SHA by `arch|compat`,
-and emits relpaths under `artifacts/<arch>/<compat_group>/libsqlite3.so`
-(`render-lsio-mod-baked-pins.sh:235-260`,
-`render-lsio-mod-baked-pins.sh:301-321`,
-`render-lsio-mod-baked-pins.sh:654-655`). The stager enforces one source
-artifact per `(compat_group, arch)` and rejects relpaths outside that shape
-(`stage-lsio-mod.sh:51-59`, `stage-lsio-mod.sh:67-88`).
+Each active `(mod, server_id, arch)` tuple has one artifact row. Its path is
+exactly `artifacts/<arch>/<compat_group>/libsqlite3.so`, its group equals the
+server's curated group, and its SHA matches the staged regular file. All active
+rows in one mod use that mod's sole curated group.
 
-Rationale: server versions with the same compat group share one built library for
-each arch. Detector and `pre` rows stay per server version; artifact files stay
-per compat group and arch. Current compat groups are data rows in
-`pins/library-compat-groups.tsv:1-3`, but the runtime validator still hardcodes
-the accepted mod/group pairs (`manifest-parser.sh:73-85`). The workflow also
-derives the build stems from the first compat group per mod, so adding a second
-same-mod group is a code and workflow change in the current implementation
-(`.github/workflows/sqlite-build.yml`, step `Load library artifact stems`;
-`tests/check_multi_version_pin_alignment.sh`, exact Emby/Plex upload-artifact
-`require_line` assertions).
-
-For Plex ICU runtime SHAs, enforcement is per `(compat_group, arch, soname)`, not
-group-global. Renderer input accepts `icu-runtime` baseline rows, ignores rows
-whose ICU role is not `linked`, and stores linked runtime SHAs by
-`compat|arch|soname` (`render-lsio-mod-baked-pins.sh:380-390`). Each Plex tuple
-then requires its three linked ICU `pre` rows to match that per-arch runtime SHA
-set (`render-lsio-mod-baked-pins.sh:576-582`). Current pins show the linked rows
-for all three runtime arch classes (`pins/runtime-baselines.tsv:50-58`).
-
-The replacement library links only `libicuucplex.so.69`,
-`libicui18nplex.so.69`, and `libicudataplex.so.69`
-(`build/Build.sh:41-49`, `pins/library-compat-groups.tsv:2`). A sibling such as
-`libicuioplex.so.69`, when captured from an image for provenance, is not part of
-the linked closure and does not become a required `pre` row unless the library's
-DT_NEEDED set changes; non-`linked` `icu-runtime` rows are ignored by the
-renderer (`render-lsio-mod-baked-pins.sh:380-390`).
+The renderer includes both `supported` and `shadow_eligible` rows. Both statuses
+must pass the same detector, target, artifact-file, Plex ICU, pool-site, review,
+source-id, and SHA closure. Status changes no integrity gate.
 
 ## Target Paths
 
-Plex replacement targets only `/usr/lib/plexmediaserver/lib/libsqlite3.so`.
-Both artifact rows and `pre target_sqlite` rows are rejected if they name any
-other Plex path (`manifest-parser.sh:591-594`, `manifest-parser.sh:647-651`).
-The CI bake-smoke target resolver enforces the same Plex baseline path before
-rendering (`tools/ci/mod-bake-smoke.sh:62-87`).
+Plex artifacts target only `/usr/lib/plexmediaserver/lib/libsqlite3.so`. Emby
+artifacts use the version-owned `target_sqlite` path from the matching `pre`
+row. Selection identifies a server before target verification; a target SHA
+never chooses a server.
 
-Emby replacement targets must be concrete versioned files matching
-`^/app/emby/lib/libsqlite3.so.<major>.<minor>.<patch>$`
-(`manifest-parser.sh:112-114`, `render-lsio-mod-baked-pins.sh:119-121`).
-The unversioned alias `/app/emby/lib/libsqlite3.so` is explicitly rejected;
-other aliases such as `/app/emby/lib/libsqlite3.so.0` fail the concrete-file
-regex (`manifest-parser.sh:595-604`, `manifest-parser.sh:652-660`;
-tests cover the `.so.0` rejection at `tests/manifest_parser_test.sh:303-305`).
-Alias symlinks are provenance-only and are never artifact or `pre target_sqlite`
-targets.
+## Source-ID Ownership
 
-A target path may differ between server versions inside one compat group and arch
-only when the same artifact SHA safely replaces each path. The renderer emits the
-per-server baseline target path, warns on divergent target paths, and fails if
-the divergent target path is paired with a different artifact SHA
-(`render-lsio-mod-baked-pins.sh:560-574`). CI bake-smoke records target paths per
-`compat_group|arch` and warns on divergence while passing the selected target to
-the renderer (`tools/ci/mod-bake-smoke.sh:150-157`,
-`tools/ci/mod-bake-smoke.sh:168-187`).
+Every Plex artifact has exactly one matching `source-id` row. OLD is the
+selected server's bundled 84-byte SQLite source id. NEW is the one decoded
+source id embedded in the replacement library. OLD and NEW differ, all rows
+share one NEW value, and the PMS detector set binds pristine, pool-patched, and
+source-id-patched whole-file states. Emby emits no source-id row.
+
+Require exactly one `plex_pms:pristine`, `plex_pms:patched`, `plex_pms:source-id-patched`, `plex_scanner:pristine`, and `plex_scanner:patched` role.
+Apply that detector set to each Plex server and architecture.
+
+## Plex ICU Ownership
+
+Each active Plex `(server_id, arch)` owns exactly one ICU runtime row for every
+linked soname. The row's image, path, group, soname, and SHA equal the matching
+version-owned `pre plex_icu_linked:<soname>` evidence. The basename and role
+suffix equal the soname. Runtime code reads and verifies these files and never
+replaces, renames, moves, deletes, or overwrites them.
 
 ## Pool-Site Review Binding
 
-The renderer binds reviews to the exact review-row site tuple:
-`server_id`, `arch`, `binary_path`, `label`, `offset`, `write_seek`,
-`original_hex`, and `patched_hex`. It hashes that tuple from the site rows and
-requires review rows to reproduce the same tuple (`render-lsio-mod-baked-pins.sh:429-481`).
-Any change to one of those fields requires new matching approved review rows.
+Every active Plex pool-site tuple has at least two independent approved review
+rows. Renderer validation binds the server, architecture, binary, label,
+offset, write seek, original bytes, and patched bytes to those reviews. A
+`pending_pool_review` curation row is invalid once all required static data and
+review evidence are complete.
 
-`baseline_sha256` is present in `pins/plex-patch-pool-sites.tsv`, but review
-rows do not carry it. The implemented binding validates `baseline_sha256`
-separately against the selected pristine detector SHA before accepting the site
-(`render-lsio-mod-baked-pins.sh:484-524`). This is the code reality: review
-approval binds the exact review tuple above, while baseline SHA drift is guarded
-by pristine-detector binding.
+## Selection and Shadow Activation
 
-Each exact site requires at least two distinct approved reviewers. Renderer
-review counting deduplicates by reviewer and requires `review_count >= 2`
-(`render-lsio-mod-baked-pins.sh:475-480`,
-`render-lsio-mod-baked-pins.sh:522-524`). The multi-version alignment test
-independently enforces approved status and fewer-than-two review rejection
-(`tests/check_multi_version_pin_alignment.sh:286-297`,
-`tests/check_multi_version_pin_alignment.sh:327-330`).
+`support_window_rows` selects `supported` and `shadow_eligible` curation rows
+for CI. Runtime detector selection then applies status:
 
-## Retired Scalar Pins
+- `supported` selects for every environment value. Literal
+  `SQLITE3_DISABLE_SHADOW_MODE=0` is rewritten to `1` in the s6 container
+  environment before services start. If that atomic override fails, the mod
+  continues with replacement only when rewrites remain off.
+- `shadow_eligible` selects and installs only when
+  `SQLITE3_DISABLE_SHADOW_MODE=0`. Unset, empty, literal `1`, and every other
+  value emit `shadow-not-enabled` and leave the runtime untouched.
+- `pending_pool_review` means static pool or review evidence is incomplete and
+  never enters the manifest support window. `unsupported` is an explicit local
+  or offline result and never enables installation.
 
-The single-version scalar pin model is retired. The complete retired-key list is:
-
-- `PLEX_IMAGE_TAG`
-- `EMBY_IMAGE_TAG`
-- `ICU_VERSION`
-- `ICU_SHA512`
-
-`tests/check_pin_alignment.sh` constructs that list and recursively rejects those
-keys under `pins/`, `.github/workflows/`, `build/`, `docker-library/`, `tools/`,
-and `scripts/` (`tests/check_pin_alignment.sh:156-173`). No environment variable
-or script path re-enables the old single-pin behavior in the current checked
-surfaces; reintroducing one of those keys in the scanned trees fails the guard.
+Shadow mode has no SHA bypass. A runtime SHA mismatch has no bypass environment
+variable. Leaving shadow mode or demoting a server requires container
+recreation so s6 rebuilds the environment and starts from the selected image.
 
 ## Moving Image Aliases and Digest Reproducibility
 
-`pins/runtime-support.tsv` stores curated `image_ref` values. Current rows use
-LSIO tag aliases, not checked-in immutable digests (`pins/runtime-support.tsv:1-5`).
-Runtime safety does not rely on `image_ref` immutability: detector SHAs, target
-`pre` SHAs, linked ICU SHAs, artifact SHAs, and pool-site byte contexts are the
-fail-closed gates (`manifest-parser.sh:554-556`,
-`manifest-parser.sh:643-669`, `manifest-parser.sh:851-898`).
-
-`pre.image_digest` is provenance. The validator only requires it to be non-empty
-and confines the `-` sentinel to that field; it does not validate digest syntax
-(`manifest-parser.sh:518-524`, `manifest-parser.sh:639-645`). CI records resolved
-repo digests for supported images in a `support-image-digests-<mod>-<arch_suffix>`
-artifact by pulling each `image_ref` and writing `image-digests.tsv`
-(`.github/workflows/sqlite-build.yml`, step `Record support image digests`).
-Bake-smoke also pulls the image,
-extracts `RepoDigests`, and injects that digest into pre fragments used for
-rendering (`tools/ci/mod-bake-smoke.sh:131-161`).
+The workflow resolves each active image reference to a digest during the build,
+records that digest in generated evidence, and builds the manifest and smoke
+inputs from the same pulled image. A release records every active server,
+image, group, and status. A changed alias fails detector or SHA closure until
+curation is re-derived.
 
 ## Detector Selection
 
-Selector role normalization collapses the three Plex PMS state rows to logical
-role `plex_pms` and the two Scanner state rows to `plex_scanner`; Emby uses
-`emby_deps` and `emby_dll` (`selector.sh:3-22`). The validator requires exactly
-five Plex detect rows per tuple and exactly two Emby detect rows per tuple
-(`manifest-parser.sh:792-809`). The selector hashes each detector file path once,
-then accepts a server id only when every required logical role exists and the
-live SHA matches one of that role's allowed SHA values (`selector.sh:81-172`).
+The selector compares complete detector role sets for one architecture. Zero
+matches produce no server. More than one match fails as ambiguous. Only after a
+unique server match does it read artifact status and decide whether the tuple
+may install.
 
-For Plex, PMS may match pool-original + OLD (`plex_pms:pristine`), pool-patched
-+ OLD (`plex_pms:patched`), or pool-patched + NEW
-(`plex_pms:source-id-patched`). Scanner may match pristine or patched. Every
-state remains an exact SHA for the same server id and arch; the added PMS state
-does not relax matching. The selector is stateless: it reads only manifest
-`detect` rows and live detector files, returns a server id for exactly one
-complete match, and logs/warn-skips with exit 0 on zero or ambiguous complete
-matches (`selector.sh:50-58`, `selector.sh:81-122`, `selector.sh:174-197`). A
-cross-product case where different detector files match different server ids
-yields zero complete matches and logs the partial-match path, not a selection
-(`selector.sh:140-172`, `selector.sh:179-191`). The SQLite target and
-`.bundled.bak` backup are not selector identity inputs; target SHA checks occur
-only after a server id is selected (`selector.sh:241-282`).
+## Retired Scalar Pins
 
-The renderer requires four curated Plex trust-anchor roles per tuple:
-`plex_pms:pristine`, `plex_pms:patched`, `plex_scanner:pristine`, and
-`plex_scanner:patched`. It rejects `plex_pms:source-id-patched` in
-`pins/runtime-baselines.tsv`. For each rendered tuple, CI exports the pristine
-PMS bytes from the pulled full Plex image and passes them as
-`--plex-pms-pristine SERVER_ID:ARCH:PATH`. The renderer verifies that file's
-whole-file SHA against `plex_pms:pristine`, applies the approved pool-site rows
-and canonical NEW source-id pin through `plex_patch_populate_pms_tmp`, hashes the
-result, and emits the fifth role. The runtime manifest therefore still contains
-all five exact detector states in state order.
-
-The computed SHA proves the emitted detector matches the exact output of the
-shared runtime byte transform for the verified pristine input, curated site
-tuples, and pinned NEW source id. It does not independently prove that the
-human-reviewed pool sites implement the intended semantic change or that the
-upstream binary was correctly chosen; those trust decisions remain in the
-curated pristine/patched anchors and pool-site reviews. Selection still compares
-one exact whole-file SHA per state. No wildcard, prefix, source-id-only, or
-cross-version match is accepted.
-
-## Curation Status
-
-`pins/runtime-support.tsv` status values are closed to:
-
-- `pending_pool_review`
-- `supported`
-- `unsupported`
-
-The renderer accepts only those values (`render-lsio-mod-baked-pins.sh:81-85`).
-Only `supported` rows are rendered into the mod support window; all other status
-values are ignored by the renderer (`render-lsio-mod-baked-pins.sh:203-232`).
-The workflow digest-recording path also filters to supported rows only
-(`.github/workflows/sqlite-build.yml`, step `Record support image digests`).
-
-Operational meanings:
-
-- `pending_pool_review`: curation row is not eligible for rendering yet because
-  required pool-site review evidence is incomplete. Code effect: ignored until
-  changed to `supported`.
-- `supported`: static evidence, artifact coverage, and required review records
-  must exist; renderer emits the row and fail-closed guards apply
-  (`render-lsio-mod-baked-pins.sh:531-588`,
-  `render-lsio-mod-baked-pins.sh:637-665`).
-- `unsupported`: retained curation/evidence row that is not rendered as a
-  supported runtime target. Runtime `unsupported` manifest rows are a separate
-  local/offline artifact-missing mechanism and require a `local-offline-*` reason
-  (`manifest-parser.sh:741-776`).
+Runtime scripts do not read `pins/versions.env`, compatibility-group source-id
+guards, scalar target SHAs, or environment-provided SHA overrides. The staged
+manifest owns every runtime checksum and source-id value.

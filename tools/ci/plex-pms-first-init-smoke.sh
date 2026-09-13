@@ -10,6 +10,18 @@ arch_suffix=$2
 run_id=$3
 artifact_dir=$4
 icu_version=$5
+support_status=${6:-supported}
+
+case "$support_status" in
+  supported|shadow_eligible) ;;
+  *) echo "FATAL: unsupported runtime-support status: $support_status" >&2; exit 1 ;;
+esac
+shadow_env=()
+shadow_marker=absent
+if [ "$support_status" = "shadow_eligible" ]; then
+  shadow_env=(-e SQLITE3_DISABLE_SHADOW_MODE=0)
+  shadow_marker=present
+fi
 
 EXPECTED_ICU_MAJOR="${icu_version%%.*}"
 : "Plex image ${plex_img} with expected ICU major ${EXPECTED_ICU_MAJOR}"
@@ -31,6 +43,7 @@ docker run --detach \
   -e PUID=1000 \
   -e PGID=1000 \
   -e VERSION=docker \
+  "${shadow_env[@]}" \
   -e SQLITE3_DISABLE_STMT_TRACE=0 \
   --mount "type=bind,src=${PMS_CONFIG_DIR},dst=/config" \
   --mount "type=bind,src=${ARTIFACT_DIR_ABS}/libsqlite3.so,dst=/usr/lib/plexmediaserver/lib/libsqlite3.so,readonly" \
@@ -80,3 +93,5 @@ if ! pms_open_marker_count="$(assert_open_marker_count "$pms_logs" "PMS")"; then
 fi
 echo "PMS_OPEN_MARKER_COUNT(unpatched)=${pms_open_marker_count}"
 assert_no_startup_config_rc21 "$pms_logs" "PMS" || exit 1
+printf '%s\n' "$pms_logs" >"$PMS_DB_COPY_DIR/shadow-marker.log"
+assert_library_shadow_marker "$PMS_DB_COPY_DIR/shadow-marker.log" "PMS" "$shadow_marker" || exit 1

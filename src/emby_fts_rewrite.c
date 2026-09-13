@@ -2573,8 +2573,19 @@ static int emby_slow_rewrite_prepare(
             );
         }
     }
+    if (obs_rewrite_shadow_enabled()) {
+        obs_log_rewrite_shadowed(
+            candidate.mode, db, zSql, scan_len,
+            candidate.sql, candidate.scan_out_len
+        );
+        free(candidate.sql);
+        return emby_retry_original_after_rewrite_failure(
+            kind, db, zSql, nByte, prepFlags, ppStmt, pzTail
+        );
+    }
     emby_log_rewrite_applied(
-        db, zSql, scan_len, candidate.sql, candidate.scan_out_len, candidate.mode
+        db, zSql, scan_len, candidate.sql,
+        candidate.scan_out_len, candidate.mode
     );
     if (pzTail) *pzTail = mapped_tail;
     free(candidate.sql);
@@ -2868,6 +2879,16 @@ __attribute__((visibility("hidden"))) int emby_fts_rewrite_prepare(
         }
 
         maybe_log_l1_l2_mismatch(db, zSql, &slots);
+        if (obs_rewrite_shadow_enabled()) {
+            obs_log_rewrite_shadowed(
+                OBS_MODE_EMBY_FTS, db, zSql, scan_len,
+                rewritten, scan_out_len
+            );
+            free(rewritten);
+            return emby_retry_original_after_rewrite_failure(
+                kind, db, zSql, nByte, prepFlags, ppStmt, pzTail
+            );
+        }
         emby_log_rewrite_applied(
             db, zSql, scan_len, rewritten, scan_out_len, OBS_MODE_EMBY_FTS
         );

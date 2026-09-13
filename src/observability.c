@@ -92,6 +92,8 @@ static atomic_int g_obs_disabled;
 static atomic_int g_stmt_trace_disabled;
 static atomic_int g_stmt_trace_sampling_disabled;
 static atomic_int g_rewrite_applied_sql_disabled;
+static atomic_int g_rewrite_shadow;
+static pthread_once_t g_rewrite_shadow_announce_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t g_obs_corr_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 static obs_corr_set g_miss_shape_set = {
     PTHREAD_MUTEX_INITIALIZER, 0, {0}, {0}
@@ -197,6 +199,7 @@ static void obs_init_once(void) {
     const char *stmt = getenv("SQLITE3_DISABLE_STMT_TRACE");
     const char *stmt_sampling = getenv("SQLITE3_DISABLE_STMT_TRACE_SAMPLING");
     const char *applied_sql = getenv("SQLITE3_DISABLE_REWRITE_APPLIED_SQL");
+    const char *shadow_mode = getenv("SQLITE3_DISABLE_SHADOW_MODE");
     atomic_store_explicit(
         &g_obs_disabled,
         (v && strcmp(v, "1") == 0) ? 1 : 0,
@@ -217,6 +220,31 @@ static void obs_init_once(void) {
         &g_rewrite_applied_sql_disabled,
         (applied_sql && strcmp(applied_sql, "1") == 0) ? 1 : 0,
         memory_order_release
+    );
+    atomic_store_explicit(
+        &g_rewrite_shadow,
+        (shadow_mode && strcmp(shadow_mode, "0") == 0) ? 1 : 0,
+        memory_order_release
+    );
+}
+
+__attribute__((visibility("hidden"))) SQLITE_API int
+obs_rewrite_shadow_enabled(void) {
+    pthread_once(&g_obs_once, obs_init_once);
+    return atomic_load_explicit(&g_rewrite_shadow, memory_order_acquire);
+}
+
+static void obs_announce_rewrite_shadow_once(void) {
+    if (!atomic_load_explicit(&g_rewrite_shadow, memory_order_acquire) ||
+        atomic_load_explicit(&g_obs_disabled, memory_order_acquire)) {
+        return;
+    }
+    obs_logf("observability", "event=rewrite_shadow_mode state=on");
+}
+
+static void obs_announce_rewrite_shadow(void) {
+    pthread_once(
+        &g_rewrite_shadow_announce_once, obs_announce_rewrite_shadow_once
     );
 }
 
@@ -1015,6 +1043,7 @@ __attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_miss(
 }
 
 static void obs_emit_rewrite_applied(
+    const char *event,
     const obs_rewrite_mode_metadata *metadata,
     sqlite3 *db,
     const char *sample,
@@ -1031,9 +1060,9 @@ static void obs_emit_rewrite_applied(
         )) {
         obs_logf(
             metadata->fn,
-            "event=rewrite_applied target=%s mode=%s db=%p sample=%s "
+            "event=%s target=%s mode=%s db=%p sample=%s "
             "count=%" PRIu64 " source_corr=%016" PRIx64 " corr=%016" PRIx64,
-            metadata->target, metadata->mode, (void *)db, sample,
+            event, metadata->target, metadata->mode, (void *)db, sample,
             count, source_corr, corr
         );
         return;
@@ -1049,16 +1078,18 @@ static void obs_emit_rewrite_applied(
         );
         obs_logf(
             metadata->fn,
-            "event=rewrite_applied target=%s mode=%s db=%p sample=%s "
+            "event=%s target=%s mode=%s db=%p sample=%s "
             "count=%" PRIu64 " source_corr=%016" PRIx64
             " corr=%016" PRIx64 " source_sql=\"%s\" sql=\"%s\"",
-            metadata->target, metadata->mode, (void *)db, sample,
+            event, metadata->target, metadata->mode, (void *)db, sample,
             count, source_corr, corr, sourcebuf, sqlbuf
         );
     }
 }
 
-__attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(
+static void obs_log_verified_rewrite(
+    const char *event,
+    const char *site,
     obs_rewrite_mode mode,
     sqlite3 *db,
     const char *source,
@@ -1077,7 +1108,7 @@ __attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(
     size_t mode_index;
 
     if (obs_is_disabled()) return;
-    metadata = obs_rewrite_mode_lookup(mode, "rewrite_applied");
+    metadata = obs_rewrite_mode_lookup(mode, site);
     if (!metadata) return;
     mode_index = (size_t)(int32_t)mode;
     state = obs_connection_state_get(db, 1);
@@ -1103,8 +1134,36 @@ __attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(
     if (!sample_label) return;
     source_corr = obs_sql_corr_key(source, source_len);
     obs_emit_rewrite_applied(
-        metadata, db, sample_label, count,
+        event, metadata, db, sample_label, count,
         source, source_len, rewritten, rewritten_len, source_corr, corr
+    );
+}
+
+__attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(
+    obs_rewrite_mode mode,
+    sqlite3 *db,
+    const char *source,
+    size_t source_len,
+    const char *rewritten,
+    size_t rewritten_len
+) {
+    obs_log_verified_rewrite(
+        "rewrite_applied", "rewrite_applied", mode, db,
+        source, source_len, rewritten, rewritten_len
+    );
+}
+
+__attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_shadowed(
+    obs_rewrite_mode mode,
+    sqlite3 *db,
+    const char *source,
+    size_t source_len,
+    const char *rewritten,
+    size_t rewritten_len
+) {
+    obs_log_verified_rewrite(
+        "rewrite_shadowed", "rewrite_shadowed", mode, db,
+        source, source_len, rewritten, rewritten_len
     );
 }
 
@@ -1340,6 +1399,7 @@ SQLITE_API int sqlite3_open(const char *filename, sqlite3 **ppDb) {
 
     pthread_once(&g_obs_once, obs_init_once);
     auto_extension_register_for_open();
+    obs_announce_rewrite_shadow();
     rc = sqlite3_open_real(filename, ppDb);
     if (!atomic_load_explicit(&g_obs_disabled, memory_order_acquire)) {
         obs_escape_unlimited(filename, file, sizeof(file));
@@ -1365,6 +1425,7 @@ SQLITE_API int sqlite3_open_v2(
 
     pthread_once(&g_obs_once, obs_init_once);
     auto_extension_register_for_open();
+    obs_announce_rewrite_shadow();
     rc = sqlite3_open_v2_real(filename, ppDb, flags, zVfs);
     if (!atomic_load_explicit(&g_obs_disabled, memory_order_acquire)) {
         obs_escape_unlimited(filename, file, sizeof(file));
@@ -1381,6 +1442,7 @@ SQLITE_API int sqlite3_open16(const void *filename, sqlite3 **ppDb) {
 
     pthread_once(&g_obs_once, obs_init_once);
     auto_extension_register_for_open();
+    obs_announce_rewrite_shadow();
     rc = sqlite3_open16_real(filename, ppDb);
     if (!atomic_load_explicit(&g_obs_disabled, memory_order_acquire)) {
         if (rc == SQLITE_OK) {

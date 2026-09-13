@@ -259,6 +259,7 @@ typedef struct rsh_contract_parity_spec {
     void *bind_ctx;
     contract_parity_row_exception_fn row_exception;
     void *row_exception_ctx;
+    int shadow_expects_original_sql;
     int minimum_rows;
 } rsh_contract_parity_spec;
 
@@ -1930,6 +1931,7 @@ static void rsh_run_contract_parity(
         spec->bind_ctx,
         spec->row_exception,
         spec->row_exception_ctx,
+        spec->shadow_expects_original_sql,
         spec->minimum_rows
     );
     rsh_contract_suite = NULL;

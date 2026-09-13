@@ -72,10 +72,10 @@ run_patch() {
 }
 
 old_id="$(awk -F '\t' '
-  NR == 1 { for (i = 1; i <= NF; i++) if ($i == "sqlite_source_id_guard") guard_col = i; next }
-  $2 == "plex" { value = $guard_col; count++ }
-  END { if (guard_col > 0 && count == 1) print value; else exit 1 }
-' pins/library-compat-groups.tsv)"
+  NR == 1 { for (i = 1; i <= NF; i++) if ($i == "bundled_sqlite_source_id") source_col = i; next }
+  $1 == "plex" && $2 == "plex-1.43.2" { value = $source_col; count++ }
+  END { if (source_col > 0 && count == 1 && length(value) == 84) print value; else exit 1 }
+' pins/runtime-support.tsv)"
 # shellcheck source=pins/versions.env
 . pins/versions.env
 new_id="${SQLITE_SOURCE_ID//%20/ }"

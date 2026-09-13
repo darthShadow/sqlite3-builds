@@ -5,9 +5,13 @@ set -euo pipefail
 grep -Fq '## LSIO Mod Architecture' docs/architecture/lsio-mods.md
 grep -Fq '## 2. LSIO mods' docs/invariants/sqlite3-builds.md
 grep -Fq 'baked-pins.txt is the only runtime SHA source' docs/invariants/sqlite3-builds.md
-grep -Fq 'meta|3|release_tag|<tag>|generated_at|<iso8601-utc>' docs/invariants/sqlite3-builds.md
+grep -Fq 'meta|4|release_tag|<tag>|generated_at|<iso8601-utc>' docs/invariants/sqlite3-builds.md
 grep -Fq 'detect|1|<mod>|<server_id>|<arch>|<path_role>|<file_path>|<sha256>' docs/invariants/sqlite3-builds.md
-grep -Fq 'artifact|1|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>' docs/invariants/sqlite3-builds.md
+grep -Fq 'artifact|2|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>|<support_status>' docs/invariants/sqlite3-builds.md
+grep -Fq 'source-id|1|plex|<server_id>|<arch>|<old_source_id>|<new_source_id>' docs/invariants/sqlite3-builds.md
+grep -Fq 'SQLITE3_DISABLE_SHADOW_MODE=0' docs/invariants/sqlite3-builds.md
+grep -Fq 'No source pin directory is staged into an LSIO mod image.' docs/invariants/sqlite3-builds.md
+grep -Fq 'Runtime SHA mismatch has no bypass environment variable' docs/architecture.md
 grep -Fq 'pre|2|<mod>|<server_id>|<arch>|<path_role>|<image_ref>|<image_digest>|<file_path>|<sha256>' docs/invariants/sqlite3-builds.md
 grep -Fq 'pool-site|1|plex|<server_id>|<arch>|<binary_path>|<label>|<offset>|<write_seek>|<original_hex>|<patched_hex>' docs/invariants/sqlite3-builds.md
 grep -Fq 'unsupported|1|<mod>|<server_id>|<arch>|<compat_group>|<reason>' docs/invariants/sqlite3-builds.md

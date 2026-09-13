@@ -21,7 +21,6 @@ export RENDER_LSIO_MOD_RUNTIME_BASELINES="${fixture_inputs}/runtime-baselines.ts
 export RENDER_LSIO_MOD_POOL_SITES="${fixture_inputs}/plex-patch-pool-sites.tsv"
 export RENDER_LSIO_MOD_POOL_REVIEWS="${fixture_inputs}/plex-pool-patch-reviews.tsv"
 export RENDER_LSIO_MOD_VERSIONS_ENV="${fixture_inputs}/versions.env"
-export MANIFEST_PARSER_ENABLE_FIXTURE_COMPAT_GROUPS=1
 
 fail() {
   echo "FATAL: $*" >&2
@@ -87,6 +86,25 @@ assert_staged_artifact() {
   [ ! -e "$legacy_path" ] || fail "unexpected schema-v2 staged artifact path: $legacy_path"
 }
 
+expect_stage_failure() {
+  local name expected manifest output rc
+  name="$1"
+  expected="$2"
+  manifest="$3"
+  shift 3
+  set +e
+  output="$(bash tools/lsio-mod/stage-lsio-mod.sh \
+    --mod emby \
+    --output-dir "$tmp/rejected-${name}" \
+    --baked-pins "$manifest" \
+    "$@" 2>&1)"
+  rc=$?
+  set -e
+  [ "$rc" -ne 0 ] || fail "$name staging unexpectedly succeeded"
+  printf '%s\n' "$output" | grep -Fq "$expected" ||
+    fail "$name staging failure mismatch: expected [$expected], output=[$output]"
+}
+
 render_common_args=(
   --release-tag 2026.05.28-r1
   --generated-at 2026-05-28T00:00:00Z
@@ -116,6 +134,34 @@ emby_arm_sha="$(write_artifact "$emby_arm" "emby stage replacement linux-arm64")
 emby_generic2_v2_sha="$(write_artifact "$emby_generic2_v2" "emby generic2 stage replacement linux-x86_64-v2")"
 emby_generic2_v3_sha="$(write_artifact "$emby_generic2_v3" "emby generic2 stage replacement linux-x86_64-v3")"
 emby_generic2_arm_sha="$(write_artifact "$emby_generic2_arm" "emby generic2 stage replacement linux-arm64")"
+
+direct_v2_manifest="$tmp/direct-v2.manifest"
+cat >"$direct_v2_manifest" <<EOF_DIRECT_V2
+meta|4|release_tag|test|generated_at|2026-09-11T00:00:00Z
+artifact|2|emby|emby-direct|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_arm_sha|supported
+EOF_DIRECT_V2
+direct_v2_staged="$tmp/direct-v2-staged"
+bash tools/lsio-mod/stage-lsio-mod.sh \
+  --mod emby \
+  --output-dir "$direct_v2_staged" \
+  --baked-pins "$direct_v2_manifest" \
+  --artifact "linux-arm64:generic:$emby_arm" >"$tmp/direct-v2-stage.out"
+assert_staged_artifact "$direct_v2_staged" linux-arm64 generic "$emby_arm"
+
+direct_v1_manifest="$tmp/direct-v1.manifest"
+sed 's/^artifact|2|/artifact|1|/' "$direct_v2_manifest" >"$direct_v1_manifest"
+expect_stage_failure artifact-v1 'unsupported artifact row version: 1' "$direct_v1_manifest" \
+  --artifact "linux-arm64:generic:$emby_arm"
+
+direct_nine_field_manifest="$tmp/direct-nine-field.manifest"
+awk 'BEGIN { FS=OFS="|" } $1=="artifact" { NF=9 } { print }' "$direct_v2_manifest" >"$direct_nine_field_manifest"
+expect_stage_failure artifact-nine-fields 'malformed artifact row in baked pins' "$direct_nine_field_manifest" \
+  --artifact "linux-arm64:generic:$emby_arm"
+
+direct_pending_manifest="$tmp/direct-pending.manifest"
+sed 's/[|]supported$/|pending_pool_review/' "$direct_v2_manifest" >"$direct_pending_manifest"
+expect_stage_failure pending-status 'unsupported artifact row status: pending_pool_review' \
+  "$direct_pending_manifest" --artifact "linux-arm64:generic:$emby_arm"
 
 plex_source_id_old='2022-09-29 15:55:41 a29f9949895322123f7c38fbe94c649a9d6e6c9cd0c3b41c96d694552f26b309'
 x86_pool_pre='\276\024\000\000\000\114\211\377\101\270\000\000\000\000\120\152'
@@ -203,10 +249,15 @@ grep -Fq 'plex_pms:source-id-patched' "$plex_staged/root-fs/opt/sqlite3-lsio-mod
 assert_staged_artifact "$plex_staged" linux-x86_64-v2 icu69 "$plex_v2"
 assert_staged_artifact "$plex_staged" linux-x86_64-v3 icu69 "$plex_v3"
 assert_staged_artifact "$plex_staged" linux-arm64 icu69 "$plex_arm"
-cmp -s pins/library-compat-groups.tsv "$plex_staged/root-fs/opt/sqlite3-lsio-mod/pins/library-compat-groups.tsv" ||
-  fail "Plex compatibility groups were not staged unchanged"
-cmp -s pins/versions.env "$plex_staged/root-fs/opt/sqlite3-lsio-mod/pins/versions.env" ||
-  fail "Plex version pins were not staged unchanged"
+[ ! -e "$plex_staged/root-fs/opt/sqlite3-lsio-mod/pins" ] ||
+  fail "Plex staging retained source pin files"
+pin_ref_status=0
+pin_ref_hits="$(grep -rnF '/opt/sqlite3-lsio-mod/pins' "$plex_staged/root-fs/opt/sqlite3-lsio-mod")" || pin_ref_status=$?
+[ "$pin_ref_status" -le 1 ] || fail "Plex staged pin-reference search failed with exit $pin_ref_status"
+if [ -n "$pin_ref_hits" ]; then
+  printf '%s\n' "$pin_ref_hits" >&2
+  fail "Plex staged runtime still references source pin files"
+fi
 
 emby_manifest="$tmp/baked-pins-emby.txt"
 emby_staged="$tmp/staged-emby"

@@ -12,7 +12,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-template="tests/fixtures/manifest-v3.template"
+template="tests/fixtures/manifest-v4.template"
 arch="linux-x86_64-v3"
 staged_root="$tmp_root/staged"
 mod_root="$staged_root/opt/sqlite3-lsio-mod"
@@ -170,7 +170,11 @@ setup_fixture_files
 render_manifest "$valid_manifest"
 normalize_valid_pool_site_contexts "$valid_manifest"
 
-assert_valid "$valid_manifest" "valid-v3"
+assert_valid "$valid_manifest" "valid-v4"
+
+legacy_v3_manifest="$tmp_root/legacy-v3.manifest"
+cp tests/fixtures/manifest-v3.template "$legacy_v3_manifest"
+assert_invalid_reason "$legacy_v3_manifest" "legacy-v3" "reason=legacy-schema-v3-meta"
 assert_eq "$plex_pms_path|$plex_pms_pristine_sha" \
   "$(manifest_parser_selected_pristine_detector_row plex "$arch" "$valid_manifest" plex-1.43.2 plex_pms)" \
   "selected pristine Plex PMS detector"
@@ -200,11 +204,90 @@ awk -F'|' '$1!="meta" { print }' "$valid_manifest" > "$bad"
 assert_invalid "$bad" "missing-meta-row"
 
 copy_bad duplicate-meta
-printf '%s\n' 'meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z' >> "$bad"
-assert_invalid "$bad" "duplicate-meta-row"
+printf '%s\n' 'meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z' >> "$bad"
+assert_invalid_reason "$bad" "duplicate-meta-row" "reason=duplicate-meta-row"
+
+copy_bad shadow-eligible-valid
+awk 'BEGIN { FS=OFS="|" } $1=="artifact" { $10="shadow_eligible" } { print }' "$valid_manifest" > "$bad"
+assert_valid "$bad" "shadow-eligible-valid"
+
+for bad_status in shadow pending_pool_review shadowed; do
+  copy_bad "artifact-status-${bad_status}"
+  awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { $10=status } { print }' status="$bad_status" "$valid_manifest" > "$bad"
+  assert_invalid_reason "$bad" "artifact-status-${bad_status}" "reason=invalid-artifact"
+done
+
+copy_bad artifact-v1
+awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { $2="1" } { print }' "$valid_manifest" > "$bad"
+assert_invalid_reason "$bad" "artifact-v1" "reason=invalid-artifact"
+
+copy_bad artifact-nine-fields
+awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { NF=9 } { print }' "$valid_manifest" > "$bad"
+assert_invalid_reason "$bad" "artifact-nine-fields" "reason=artifact-arity"
+
+copy_bad missing-source-id
+awk 'BEGIN { FS=OFS="|" } $1!="source-id" { print }' "$valid_manifest" > "$bad"
+assert_invalid_reason "$bad" "missing-source-id" "reason=missing-source-id"
+
+copy_bad duplicate-source-id
+awk -F'|' '$1=="source-id" { print; exit }' "$valid_manifest" >> "$bad"
+assert_invalid_reason "$bad" "duplicate-source-id" "reason=duplicate-row-key"
+
+copy_bad equal-source-id
+awk 'BEGIN { FS=OFS="|" } $1=="source-id" { $7=$6 } { print }' "$valid_manifest" > "$bad"
+assert_invalid_reason "$bad" "equal-source-id" "reason=invalid-source-id"
+
+for separator_name in tab vertical-tab; do
+  copy_bad "source-id-${separator_name}-separator"
+  awk 'BEGIN { FS=OFS="|"; separator = separator_name == "tab" ? "\t" : sprintf("%c", 11) }
+    $1=="source-id" {
+      sub(/ /, separator, $6)
+      sub(/ /, separator, $7)
+    }
+    { print }
+  ' separator_name="$separator_name" "$valid_manifest" > "$bad"
+  assert_invalid_reason "$bad" "source-id-${separator_name}-separator" "reason=invalid-source-id"
+done
+
+copy_bad source-id-arity
+printf '%s\n' 'source-id|1|plex|plex-bad' >> "$bad"
+assert_invalid_reason "$bad" "source-id-arity" "reason=source-id-arity"
+
+for mutation in version mod arch old new; do
+  copy_bad "source-id-${mutation}"
+  awk 'BEGIN { FS=OFS="|" }
+    $1=="source-id" {
+      if (mutation=="version") $2="2"
+      else if (mutation=="mod") $3="emby"
+      else if (mutation=="arch") $5="linux-riscv64"
+      else if (mutation=="old") $6="bad"
+      else if (mutation=="new") $7="bad"
+    }
+    { print }
+  ' mutation="$mutation" "$valid_manifest" > "$bad"
+  assert_invalid_reason "$bad" "source-id-${mutation}" "reason=invalid-source-id"
+done
+
+copy_bad source-id-new-mismatch
+awk -F'|' '$1=="source-id" { print "source-id|1|plex|plex-other|linux-arm64|" $6 "|2026-07-24 19:02:57 cf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc"; exit }' "$valid_manifest" >> "$bad"
+assert_invalid_reason "$bad" "source-id-new-mismatch" "reason=source-id-new-mismatch"
+
+for compat_group in generic2 future.group-3 a_b; do
+  copy_bad "compat-${compat_group}"
+  awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { $6=group; $7="artifacts/" $5 "/" group "/libsqlite3.so" } { print }' group="$compat_group" "$valid_manifest" > "$bad"
+  mkdir -p "$artifact_root/$arch/$compat_group"
+  cp "$artifact_root/$arch/generic/libsqlite3.so" "$artifact_root/$arch/$compat_group/libsqlite3.so"
+  assert_valid "$bad" "compat-${compat_group}"
+done
+
+for compat_group in '' '/bad' '.leading' 'bad|pipe' 'bad group'; do
+  copy_bad "compat-invalid-${compat_group//[^A-Za-z0-9]/_}"
+  awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { $6=group } { print }' group="$compat_group" "$valid_manifest" > "$bad"
+  assert_invalid "$bad" "compat-invalid-${compat_group//[^A-Za-z0-9]/_}"
+done
 
 copy_bad meta-arity
-printf '%s\n' 'meta|3|release_tag|2026.05.28-r1|generated_at' >> "$bad"
+printf '%s\n' 'meta|4|release_tag|2026.05.28-r1|generated_at' >> "$bad"
 assert_invalid "$bad" "meta-arity"
 
 copy_bad detect-arity
@@ -212,7 +295,7 @@ printf '%s\n' 'detect|1|emby|emby-bad' >> "$bad"
 assert_invalid "$bad" "detect-arity"
 
 copy_bad artifact-arity
-printf '%s\n' 'artifact|1|emby|emby-bad' >> "$bad"
+printf '%s\n' 'artifact|2|emby|emby-bad' >> "$bad"
 assert_invalid "$bad" "artifact-arity"
 
 copy_bad pre-arity

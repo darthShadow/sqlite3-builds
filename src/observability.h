@@ -44,6 +44,19 @@ __attribute__((visibility("hidden"))) SQLITE_API void obs_log_index_missing(
     sqlite3 *db,
     obs_rewrite_mode mode
 );
+__attribute__((visibility("hidden"))) SQLITE_API int
+obs_rewrite_shadow_enabled(void);
+
+__attribute__((visibility("hidden"))) SQLITE_API void
+obs_log_rewrite_shadowed(
+    obs_rewrite_mode mode,
+    sqlite3 *db,
+    const char *source_sql,
+    size_t source_len,
+    const char *rewritten_sql,
+    size_t rewritten_len
+);
+
 __attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(
     obs_rewrite_mode mode,
     sqlite3 *db,

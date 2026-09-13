@@ -6,6 +6,8 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${script_dir}/lib/assertions.sh"
 # shellcheck source=tools/ci/retry.sh
 . "${script_dir}/retry.sh"
+# shellcheck source=tools/ci/lib/support-window.sh
+. "${script_dir}/lib/support-window.sh"
 
 MATRIX_MOD=$1
 MATRIX_IMAGE_NAME=$2
@@ -139,16 +141,16 @@ pre_fragment="${tmpdir}/pre-fragment.txt"
 sha256sums="${tmpdir}/SHA256SUMS"
 baked_pins="${tmpdir}/baked-pins.txt"
 support_rows="${tmpdir}/support-rows.tsv"
+expected_coverage="${tmpdir}/expected-coverage.tsv"
+observed_coverage="${tmpdir}/observed-coverage.tsv"
 : > "$pre_fragment"
 : > "$sha256sums"
+: > "$expected_coverage"
+: > "$observed_coverage"
 
-awk -F '\t' -v want_mod="$MATRIX_MOD" '
-  $0 ~ /^[[:space:]]*($|#)/ { next }
-  $1 == "mod" { next }
-  $1 == want_mod && $5 == "supported" { print $2 "\t" $3 "\t" $4 }
-' pins/runtime-support.tsv > "$support_rows"
+support_window_rows "$MATRIX_MOD" pins/runtime-support.tsv > "$support_rows"
 [ -s "$support_rows" ] || {
-  echo "FATAL: no supported runtime rows for mod: $MATRIX_MOD" >&2
+  echo "FATAL: no active runtime rows for mod: $MATRIX_MOD" >&2
   exit 1
 }
 
@@ -177,8 +179,9 @@ extract_image_file() {
 }
 
 plex_pms_render_args=()
-while IFS=$'\t' read -r server_id lsio_image compat_group; do
+while IFS=$'\t' read -r server_id lsio_image compat_group support_status; do
   [ -n "$server_id" ] || continue
+  : "$support_status"
   remember_support_group "$compat_group"
   retry docker pull "$lsio_image"
   image_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$lsio_image")"
@@ -367,10 +370,120 @@ wait_for_tcp_port() {
   fi
 }
 
+expected_target_sha_for_lane() {
+  local server_id="$1" arch_suffix="$2"
+  awk -F '\t' -v want_mod="$MATRIX_MOD" -v want_server="$server_id" -v want_arch="$arch_suffix" '
+    $1 == "pre" && $2 == want_mod && $3 == want_server && $5 == "target_sqlite" &&
+      ((want_arch == "amd64" && ($4 == "linux-x86_64-v2" || $4 == "linux-x86_64-v3")) ||
+       (want_arch == "arm64" && $4 == "linux-arm64")) {
+      sha[$12] = 1
+    }
+    END {
+      for (value in sha) {
+        count++
+        selected = value
+      }
+      if (count != 1 || selected !~ /^[0-9a-f]{64}$/) {
+        printf "FATAL: expected one target SHA for server_id=%s arch=%s, found %d\n", want_server, want_arch, count > "/dev/stderr"
+        exit 1
+      }
+      print selected
+    }
+  ' pins/runtime-baselines.tsv
+}
+
+group_smoke_server_for_server() {
+  local server_id="$1" compat_group
+  compat_group="$(awk -F '\t' -v want_mod="$MATRIX_MOD" -v want_server="$server_id" '
+    $1 == want_mod && $2 == want_server { count++; value = $4 }
+    END {
+      if (count != 1 || value == "") exit 1
+      print value
+    }
+  ' pins/runtime-support.tsv)" || {
+    echo "FATAL: cannot resolve compatibility group for $server_id" >&2
+    exit 1
+  }
+  awk -F '\t' -v want_mod="$MATRIX_MOD" -v want_group="$compat_group" '
+    $1 == want_group && $2 == want_mod { count++; value = $8 }
+    END {
+      if (count != 1 || value == "" || value == "-") exit 1
+      print value
+    }
+  ' pins/library-compat-groups.tsv || {
+    echo "FATAL: cannot resolve smoke server for compatibility group $compat_group" >&2
+    exit 1
+  }
+}
+
+wait_for_shadow_no_opt_in() {
+  local output="$1" run_label="$2"
+  wait_for_slice_marker 0 "$output" 'event=shadow-not-enabled' "$run_label"
+  wait_for_slice_marker 0 "$output" '[ls.io-init] done.' "$run_label"
+  if [ "$MATRIX_MOD" = "plex" ]; then
+    wait_for_tcp_port 32400 "$run_label"
+  else
+    wait_for_tcp_port 8096 "$run_label"
+  fi
+  write_log_slice 0 "$output"
+}
+
+run_shadow_candidate() {
+  local output="$1" run_label="$2"
+  local sqlite_cli='/usr/lib/plexmediaserver/Plex SQLite'
+  # Why: the Plex FTS rewrite matches only a DB named com.plexapp.plugins.library.db (src/plex_fts_rewrite.c), so the candidate DB takes that name in a smoke-owned folder, never under /config.
+  local shadow_db_dir='/tmp/sqlite3-builds-shadow-smoke'
+  local shadow_db="${shadow_db_dir}/com.plexapp.plugins.library.db"
+  local match_sql="select tags.id from tags join fts4_tag_titles_icu on fts4_tag_titles_icu.rowid=tags.id where fts4_tag_titles_icu.tag match 'Django*' and tag_type=6"
+  [ "$MATRIX_MOD" = "plex" ] || {
+    echo "FATAL: shadow candidate smoke is not defined for mod: $MATRIX_MOD" >&2
+    exit 1
+  }
+  if ! docker exec "$smoke_container" test -f "$shadow_db"; then
+    docker exec "$smoke_container" mkdir -p "$shadow_db_dir"
+    docker exec -i "$smoke_container" "$sqlite_cli" "$shadow_db" >/dev/null <<'EOF_SHADOW_SCHEMA'
+CREATE TABLE tags(id INTEGER PRIMARY KEY, tag_type INTEGER NOT NULL);
+CREATE VIRTUAL TABLE fts4_tag_titles_icu USING fts4(tag);
+INSERT INTO tags VALUES(10,6),(11,6),(12,1);
+INSERT INTO fts4_tag_titles_icu(rowid, tag) VALUES(10,'Django Alpha'),(11,'Django Beta'),(12,'Django Other');
+EOF_SHADOW_SCHEMA
+  fi
+  if ! docker exec "$smoke_container" "$sqlite_cli" "$shadow_db" "$match_sql" >"$output" 2>&1; then
+    cat "$output"
+    echo "FATAL: ${run_label} shadow candidate command failed" >&2
+    exit 1
+  fi
+  assert_library_shadow_marker "$output" "$run_label" present
+  assert_shadow_candidate "$output" "$run_label"
+}
+
+run_shadow_off_control() {
+  local output="$1"
+  local sqlite_cli='/usr/lib/plexmediaserver/Plex SQLite'
+  # Why: the Plex FTS rewrite matches only a DB named com.plexapp.plugins.library.db (src/plex_fts_rewrite.c), so the candidate DB takes that name in a smoke-owned folder, never under /config.
+  local shadow_db_dir='/tmp/sqlite3-builds-shadow-smoke'
+  local shadow_db="${shadow_db_dir}/com.plexapp.plugins.library.db"
+  local match_sql="select tags.id from tags join fts4_tag_titles_icu on fts4_tag_titles_icu.rowid=tags.id where fts4_tag_titles_icu.tag match 'Django*' and tag_type=6"
+  if ! docker exec -e SQLITE3_DISABLE_SHADOW_MODE=1 "$smoke_container" "$sqlite_cli" "$shadow_db" "$match_sql" >"$output" 2>&1; then
+    cat "$output"
+    echo "FATAL: shadow-off candidate control failed" >&2
+    exit 1
+  fi
+  if ! grep -Fq 'event=rewrite_applied' "$output" &&
+     ! grep -F ' trace_stmt ' "$output" | grep -Fq 'unlikely(tag_type=6)'; then
+    cat "$output"
+    echo "FATAL: shadow-off control did not expose rewritten SQL" >&2
+    exit 1
+  fi
+}
+
 run_support_smoke() {
-  local server_id lsio_image server_tag smoke_ref smoke_dockerfile log_cursor config_tag
+  local server_id lsio_image support_status server_tag smoke_ref smoke_dockerfile log_cursor config_tag
+  local target_path expected_target_sha actual_target_sha smoke_server_id
+  local -a runtime_env
   server_id="$1"
   lsio_image="$2"
+  support_status="$3"
   server_tag="$(printf '%s' "$server_id" | tr -c 'A-Za-z0-9_.-' '-')"
   smoke_ref="ghcr.io/${OWNER_NAME}/${MATRIX_IMAGE_NAME}:${GITHUB_RUN_ID}-${MATRIX_MOD}-${MATRIX_ARCH_SUFFIX}-${server_tag}-smoke"
   smoke_dockerfile="${tmpdir}/Dockerfile.smoke.${server_tag}"
@@ -383,14 +496,71 @@ run_support_smoke() {
   run2_logs="${tmpdir}/smoke-${server_tag}-run2.log"
   run3_logs="${tmpdir}/smoke-${server_tag}-run3.log"
 
+  case "$support_status" in
+    supported)
+      runtime_env=(-e SQLITE3_DISABLE_STMT_TRACE=0)
+      printf '%s\t%s\n' "$server_id" normal_install >>"$expected_coverage"
+      printf '%s\t%s\n' "$server_id" normal_restart_1 >>"$expected_coverage"
+      printf '%s\t%s\n' "$server_id" normal_restart_2 >>"$expected_coverage"
+      ;;
+    shadow_eligible)
+      runtime_env=(
+        -e SQLITE3_DISABLE_SHADOW_MODE=0
+        -e SQLITE3_DISABLE_STMT_TRACE=0
+        -e SQLITE3_DISABLE_STMT_TRACE_SAMPLING=1
+      )
+      if [ "$MATRIX_MOD" = "plex" ]; then
+        runtime_env+=(
+          -e SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE=0
+          -e SQLITE3_DISABLE_PLEX_ONDECK_REWRITE=0
+        )
+      else
+        runtime_env+=(-e SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE=0)
+      fi
+      printf '%s\t%s\n' "$server_id" shadow_no_opt_in >>"$expected_coverage"
+      printf '%s\t%s\n' "$server_id" shadow_install >>"$expected_coverage"
+      printf '%s\t%s\n' "$server_id" shadow_restart_1 >>"$expected_coverage"
+      printf '%s\t%s\n' "$server_id" shadow_restart_2 >>"$expected_coverage"
+      ;;
+    *)
+      echo "FATAL: unsupported runtime-support status: $support_status" >&2
+      exit 1
+      ;;
+  esac
+
   trap 'docker logs "$smoke_container" 2>&1 || true; docker rm -f "$smoke_container" >/dev/null 2>&1 || true' EXIT
+
+  if [ "$support_status" = "shadow_eligible" ]; then
+    shadow_no_opt_in_logs="${tmpdir}/smoke-${server_tag}-shadow-no-opt-in.log"
+    docker run --detach \
+      --name "$smoke_container" \
+      -e PUID=1000 \
+      -e PGID=1000 \
+      "$smoke_ref"
+    wait_for_shadow_no_opt_in "$shadow_no_opt_in_logs" "shadow no-opt-in"
+    debug_cat "$shadow_no_opt_in_logs"
+    assert_shadow_untouched "$shadow_no_opt_in_logs" "shadow no-opt-in"
+    target_path="$(target_path_for_server_arch "$MATRIX_MOD" "$server_id" "${runtime_arches[0]}")"
+    expected_target_sha="$(expected_target_sha_for_lane "$server_id" "$MATRIX_ARCH_SUFFIX")"
+    actual_target_sha="$(docker exec "$smoke_container" sha256sum "$target_path" | awk '{print $1}')"
+    [ "$actual_target_sha" = "$expected_target_sha" ] || {
+      echo "FATAL: shadow no-opt-in changed target: expected_sha256=$expected_target_sha actual_sha256=$actual_target_sha" >&2
+      exit 1
+    }
+    if docker exec "$smoke_container" test -e "${target_path}.bundled.bak"; then
+      echo "FATAL: shadow no-opt-in created bundled backup: ${target_path}.bundled.bak" >&2
+      exit 1
+    fi
+    printf '%s\t%s\n' "$server_id" shadow_no_opt_in >>"$observed_coverage"
+    docker rm -f "$smoke_container" >/dev/null
+  fi
 
   log_cursor=0
   docker run --detach \
     --name "$smoke_container" \
     -e PUID=1000 \
     -e PGID=1000 \
-    -e SQLITE3_DISABLE_STMT_TRACE=0 \
+    "${runtime_env[@]}" \
     "$smoke_ref"
   if [ "$MATRIX_MOD" = "plex" ]; then
     wait_for_plex_slice "$log_cursor" "$run1_logs" "run 1" 'plex_patch event=source-id-patched binary=/usr/lib/plexmediaserver/Plex Media Server' 'pool_patch event=patched binary=/usr/lib/plexmediaserver/Plex Media Scanner'
@@ -411,6 +581,13 @@ run_support_smoke() {
     assert_swap_run "$run1_logs" "run 1" installed
     require_grep 'mod=emby phase=04-config event=missing-config' "$run1_logs" "FATAL: run 1 missing Emby initial missing-config marker"
     assert_runtime_load "$run1_logs" "run 1" "$MATRIX_MOD" "$SQLITE_VERSION_DOTTED"
+  fi
+  if [ "$support_status" = "shadow_eligible" ]; then
+    run_shadow_candidate "${tmpdir}/smoke-${server_tag}-run1-candidate.log" "run 1"
+    run_shadow_off_control "${tmpdir}/smoke-${server_tag}-shadow-off-control.log"
+    printf '%s\t%s\n' "$server_id" shadow_install >>"$observed_coverage"
+  else
+    printf '%s\t%s\n' "$server_id" normal_install >>"$observed_coverage"
   fi
 
   log_cursor="$(capture_log_cursor)"
@@ -436,6 +613,12 @@ run_support_smoke() {
     done
     assert_runtime_load "$run2_logs" "run 2" "$MATRIX_MOD" "$SQLITE_VERSION_DOTTED"
   fi
+  if [ "$support_status" = "shadow_eligible" ]; then
+    run_shadow_candidate "${tmpdir}/smoke-${server_tag}-run2-candidate.log" "run 2"
+    printf '%s\t%s\n' "$server_id" shadow_restart_1 >>"$observed_coverage"
+  else
+    printf '%s\t%s\n' "$server_id" normal_restart_1 >>"$observed_coverage"
+  fi
 
   log_cursor="$(capture_log_cursor)"
   docker stop -t 60 "$smoke_container" >/dev/null
@@ -458,16 +641,47 @@ run_support_smoke() {
     assert_emby_run3_idempotent "$run3_logs"
     assert_runtime_load "$run3_logs" "run 3" "$MATRIX_MOD" "$SQLITE_VERSION_DOTTED"
   fi
+  if [ "$support_status" = "shadow_eligible" ]; then
+    run_shadow_candidate "${tmpdir}/smoke-${server_tag}-run3-candidate.log" "run 3"
+    printf '%s\t%s\n' "$server_id" shadow_restart_2 >>"$observed_coverage"
+  else
+    printf '%s\t%s\n' "$server_id" normal_restart_2 >>"$observed_coverage"
+  fi
 
   docker rm -f "$smoke_container" >/dev/null 2>&1 || true
   trap - EXIT
+
+  if [ "$support_status" = "supported" ] && [ "$MATRIX_ARCH_SUFFIX" = "amd64" ]; then
+    smoke_server_id="$(group_smoke_server_for_server "$server_id")"
+    if [ "$server_id" = "$smoke_server_id" ]; then
+      override_logs="${tmpdir}/smoke-${server_tag}-supported-override.log"
+      override_value="${tmpdir}/smoke-${server_tag}-supported-override-value"
+      printf '%s\t%s\n' "$server_id" supported_override >>"$expected_coverage"
+      trap 'docker logs "$smoke_container" 2>&1 || true; docker rm -f "$smoke_container" >/dev/null 2>&1 || true' EXIT
+      docker run --detach \
+        --name "$smoke_container" \
+        -e PUID=1000 \
+        -e PGID=1000 \
+        -e SQLITE3_DISABLE_SHADOW_MODE=0 \
+        "$smoke_ref"
+      wait_for_slice_marker 0 "$override_logs" 'event=shadow-setting-overridden' "supported override"
+      wait_for_slice_marker 0 "$override_logs" '[ls.io-init] done.' "supported override"
+      write_log_slice 0 "$override_logs"
+      docker exec "$smoke_container" cat /run/s6/container_environment/SQLITE3_DISABLE_SHADOW_MODE >"$override_value"
+      assert_shadow_override "$override_logs" "supported override" "$override_value"
+      printf '%s\t%s\n' "$server_id" supported_override >>"$observed_coverage"
+      docker rm -f "$smoke_container" >/dev/null 2>&1 || true
+      trap - EXIT
+    fi
+  fi
 }
 
-while IFS=$'\t' read -r server_id lsio_image _compat_group; do
+while IFS=$'\t' read -r server_id lsio_image _compat_group support_status; do
   [ -n "$server_id" ] || continue
-  run_support_smoke "$server_id" "$lsio_image"
+  run_support_smoke "$server_id" "$lsio_image" "$support_status"
 done < "$support_rows"
 
+assert_smoke_coverage "$expected_coverage" "$observed_coverage"
 mkdir -p "mod-image-${MATRIX_MOD}-${MATRIX_ARCH_SUFFIX}"
 docker save "$mod_ref" -o "mod-image-${MATRIX_MOD}-${MATRIX_ARCH_SUFFIX}/image.tar"
 printf '%s\n' "$mod_ref" > "mod-image-${MATRIX_MOD}-${MATRIX_ARCH_SUFFIX}/image-ref.txt"

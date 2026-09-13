@@ -98,7 +98,7 @@ prepare_plex_case() {
   scanner_patched_sha="$(sha_file "$case_root/scanner-patched")"
 
   cat > "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_PINS
-meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
+meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
 detect|1|plex|plex-unsupported|linux-arm64|plex_pms:pristine|$pms_path|$pms_sha
 detect|1|plex|plex-unsupported|linux-arm64|plex_pms:patched|$pms_path|$pms_patched_sha
 detect|1|plex|plex-unsupported|linux-arm64|plex_pms:source-id-patched|$pms_path|$pms_source_id_patched_sha
@@ -142,7 +142,7 @@ prepare_emby_case() {
   dll_sha="$(sha_file "$dll_path")"
 
   cat > "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_PINS
-meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
+meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
 detect|1|emby|emby-unsupported|linux-arm64|emby_deps|$deps_path|$deps_sha
 detect|1|emby|emby-unsupported|linux-arm64|emby_dll|$dll_path|$dll_sha
 unsupported|1|emby|emby-unsupported|linux-arm64|generic|local-offline-fixture

@@ -109,6 +109,115 @@ assert_emby_compile_options() {
   fi
 }
 
+resolve_emby_target_sqlite() {
+  local baselines_file=$1 server_id=$2 arch=$3 image_ref=$4
+  awk -F '\t' \
+    -v want_server_id="$server_id" \
+    -v want_arch="$arch" \
+    -v want_image_ref="$image_ref" '
+      $1 == "pre" && $2 == "emby" && $3 == want_server_id &&
+        $4 == want_arch && $5 == "target_sqlite" {
+        count++
+        pinned_image_ref = $6
+        target_path = $8
+      }
+      END {
+        if (count != 1) {
+          printf "FATAL: expected exactly one Emby target_sqlite row for server_id=%s arch=%s, found %d\n", want_server_id, want_arch, count > "/dev/stderr"
+          exit 1
+        }
+        if (pinned_image_ref != want_image_ref) {
+          printf "FATAL: Emby target_sqlite image mismatch for server_id=%s arch=%s: pin=%s smoke=%s\n", want_server_id, want_arch, pinned_image_ref, want_image_ref > "/dev/stderr"
+          exit 1
+        }
+        print target_path
+      }
+    ' "$baselines_file"
+}
+
+assert_emby_target_exists_in_image() {
+  local image_ref=$1 target_path=$2
+  if docker run --rm --entrypoint /bin/sh "$image_ref" -c 'test -f "$1"' sh "$target_path"; then
+    return 0
+  fi
+  echo "FATAL: Emby image $image_ref does not contain pinned target_sqlite path $target_path; refusing a bind mount that would create an unused destination" >&2
+  return 1
+}
+
+# Print "pid=<pid> command=<cmdline>" for each EmbyServer process whose maps include target_path.
+# The kernel lets a process read /proc/<pid>/maps only with the target's uid and gid (or CAP_SYS_PTRACE),
+# and docker exec runs as root without it, so each pid is read as its owner. A pid whose maps stay unreadable fails loud.
+emby_loaded_processes() {
+  local container=$1 target_path=$2
+  local pid_owners pid uid gid
+
+  # The [E] keeps this probe's own command line from matching its pattern.
+  if ! pid_owners="$(docker exec "$container" /bin/sh -c '
+    for proc_dir in /proc/[0-9]*; do
+      pid=${proc_dir#/proc/}
+      command_line=$(tr "\000" " " 2>/dev/null < "$proc_dir/cmdline") || continue
+      case "$command_line" in
+        *[E]mbyServer*)
+          uid=$(sed -n "s/^Uid:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$proc_dir/status")
+          gid=$(sed -n "s/^Gid:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$proc_dir/status")
+          printf "%s %s %s\n" "$pid" "$uid" "$gid" ;;
+      esac
+    done
+  ')"; then
+    echo "FATAL: cannot list EmbyServer processes in Emby container $container" >&2
+    return 1
+  fi
+
+  while read -r pid uid gid; do
+    [ -n "$pid" ] || continue
+    if ! docker exec --user "$uid:$gid" "$container" /bin/sh -c '
+      target_path=$1 pid=$2
+      if ! maps=$(cat "/proc/$pid/maps" 2>&1); then
+        [ -d "/proc/$pid" ] || exit 0
+        echo "FATAL: cannot read /proc/$pid/maps of EmbyServer pid=$pid as uid=$(id -u) gid=$(id -g): $maps" >&2
+        exit 1
+      fi
+      case "$maps" in
+        *"$target_path"*) printf "pid=%s command=%s\n" "$pid" "$(tr "\000" " " < "/proc/$pid/cmdline")" ;;
+      esac
+    ' sh "$target_path" "$pid"; then
+      echo "FATAL: cannot inspect maps of EmbyServer pid=$pid (uid=$uid gid=$gid) in Emby container $container" >&2
+      return 1
+    fi
+  done <<<"$pid_owners"
+}
+
+assert_emby_loaded_artifact() {
+  local container=$1 target_path=$2 artifact_path=$3
+  local artifact_sha_output artifact_sha mounted_sha_output mounted_sha loaded_processes
+
+  if ! artifact_sha_output="$(sha256sum "$artifact_path")"; then
+    echo "FATAL: cannot hash extracted generic library at $artifact_path" >&2
+    return 1
+  fi
+  artifact_sha=${artifact_sha_output%% *}
+
+  if ! mounted_sha_output="$(docker exec "$container" sha256sum "$target_path")"; then
+    echo "FATAL: cannot hash mounted Emby target $target_path in container $container" >&2
+    return 1
+  fi
+  mounted_sha=${mounted_sha_output%% *}
+  if [ "$mounted_sha" != "$artifact_sha" ]; then
+    echo "FATAL: mounted Emby target does not match extracted generic library: target=$target_path mounted_sha256=$mounted_sha artifact_sha256=$artifact_sha" >&2
+    return 1
+  fi
+
+  if ! loaded_processes="$(emby_loaded_processes "$container" "$target_path")"; then
+    return 1
+  fi
+  if [ -z "$loaded_processes" ]; then
+    echo "FATAL: no EmbyServer process maps the mounted built library at $target_path" >&2
+    return 1
+  fi
+
+  printf 'Emby loaded artifact: target=%s sha256=%s\n%s\n' "$target_path" "$artifact_sha" "$loaded_processes"
+}
+
 # File-based helpers (exit on failure; cat the file for CI diagnostics)
 
 require_grep() {
@@ -143,6 +252,69 @@ reject_grep() {
 fixed_count() {
   local needle="$1" file="$2"
   awk -v needle="$needle" 'index($0, needle) { count++ } END { print count + 0 }' "$file"
+}
+
+assert_library_shadow_marker() {
+  local file="$1" label="$2" expected="$3" count
+  count="$(fixed_count ' observability event=rewrite_shadow_mode state=on' "$file")"
+  case "$expected" in
+    present) [ "$count" -eq 1 ] ;;
+    absent) [ "$count" -eq 0 ] ;;
+    *) echo "FATAL: ${label} invalid shadow marker expectation: ${expected}" >&2; return 1 ;;
+  esac || { cat "$file"; echo "FATAL: ${label} shadow marker count: expected=${expected} actual=${count}" >&2; return 1; }
+}
+
+assert_shadow_untouched() {
+  local file="$1" label="$2" marker
+  require_grep 'event=shadow-not-enabled' "$file" "FATAL: ${label} missing shadow-not-enabled"
+  for marker in 'event=installed' 'plex_patch event=source-id-patched' 'pool_patch event=patched' 'event=shadow-active'; do
+    reject_grep "$marker" "$file" "FATAL: ${label} shadow-disabled run mutated runtime state: ${marker}"
+  done
+}
+
+assert_shadow_override() {
+  local file="$1" label="$2" value_file="$3" value
+  [ -f "$value_file" ] || { echo "FATAL: ${label} missing shadow override file" >&2; return 1; }
+  value="$(cat "$value_file")"
+  [ "$value" = "1" ] || { echo "FATAL: ${label} shadow override value: expected=[1] actual=[${value}]" >&2; return 1; }
+  [ "$(fixed_count 'event=shadow-setting-overridden' "$file")" -eq 1 ] || { echo "FATAL: ${label} shadow override marker count" >&2; return 1; }
+  reject_grep 'event=shadow-override-failed' "$file" "FATAL: ${label} shadow override reported failure"
+}
+
+assert_shadow_candidate() {
+  local file="$1" label="$2" original_sql shadow_line
+  original_sql="select tags.id from tags join fts4_tag_titles_icu on fts4_tag_titles_icu.rowid=tags.id where fts4_tag_titles_icu.tag match 'Django*' and tag_type=6"
+  [ "$(fixed_count 'event=rewrite_shadowed target=plex mode=fts+tag_type' "$file")" -eq 1 ] || { cat "$file"; echo "FATAL: ${label} missing rewrite_shadowed candidate" >&2; return 1; }
+  if grep -F ' trace_stmt ' "$file" | grep -F 'unlikely(tag_type=6)' >/dev/null; then
+    cat "$file"
+    echo "FATAL: ${label} shadow candidate executed rewritten SQL" >&2
+    return 1
+  fi
+  shadow_line="$(grep -F 'event=rewrite_shadowed target=plex mode=fts+tag_type' "$file")"
+  case "$shadow_line" in
+    *"source_sql=\"${original_sql}\""*) ;;
+    *) cat "$file"; echo "FATAL: ${label} shadow candidate source_sql mismatch" >&2; return 1 ;;
+  esac
+  if ! grep -F ' trace_stmt ' "$file" | grep -F "sql=\"${original_sql}\"" >/dev/null; then
+    cat "$file"
+    echo "FATAL: ${label} shadow candidate missing original STMT SQL" >&2
+    return 1
+  fi
+  reject_grep 'event=rewrite_applied' "$file" "FATAL: ${label} shadow candidate emitted rewrite_applied"
+}
+
+assert_smoke_coverage() {
+  local expected="$1" observed="$2" ledger duplicate
+  for ledger in "$expected" "$observed"; do
+    duplicate="$(awk 'NF { count[$0]++ } END { for (row in count) if (count[row] != 1) print row }' "$ledger")"
+    [ -z "$duplicate" ] || { echo "FATAL: duplicate smoke coverage row in ${ledger}: ${duplicate}" >&2; return 1; }
+  done
+  LC_ALL=C sort -u "$expected" >"${expected}.sorted"
+  LC_ALL=C sort -u "$observed" >"${observed}.sorted"
+  if ! diff -u "${expected}.sorted" "${observed}.sorted"; then
+    echo "FATAL: smoke coverage set mismatch" >&2
+    return 1
+  fi
 }
 
 assert_component_present() {

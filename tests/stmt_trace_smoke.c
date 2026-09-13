@@ -732,6 +732,87 @@ static int child_applied_sampling(void) {
     return 0;
 }
 
+static int child_shadow_sampling(void) {
+    static const char source_a[] = "SELECT shadow_source_a";
+    static const char rewritten_a[] = "SELECT shadow_rewritten_a";
+    static const char source_b[] = "SELECT shadow_source_b";
+    static const char rewritten_b[] = "SELECT shadow_rewritten_b";
+    struct fake_db db = { .filename = "/tmp/shadow-sampling-smoke.db" };
+    unsigned i;
+
+    reset_fault_state();
+    for (i = 1; i <= 1025u; i++) {
+        const char *source = (i == 2u || i == 3u) ? source_b : source_a;
+        const char *rewritten =
+            (i == 2u || i == 3u) ? rewritten_b : rewritten_a;
+        obs_log_rewrite_shadowed(
+            OBS_MODE_EMBY_EPISODES_LATEST, (sqlite3 *)&db,
+            source, strlen(source), rewritten, strlen(rewritten)
+        );
+    }
+    free_fake_clientdata(&db);
+    return 0;
+}
+
+static int child_shadow_privacy(void) {
+    static const char source[] = "SELECT shadow_private_source";
+    static const char rewritten[] = "SELECT shadow_private_rewritten";
+    struct fake_db db = { .filename = "/tmp/shadow-privacy-smoke.db" };
+
+    reset_fault_state();
+    obs_log_rewrite_shadowed(
+        OBS_MODE_PLEX_FTS, (sqlite3 *)&db,
+        source, strlen(source), rewritten, strlen(rewritten)
+    );
+    free_fake_clientdata(&db);
+    return 0;
+}
+
+static int child_applied_privacy(void) {
+    static const char source[] = "SELECT applied_private_source";
+    static const char rewritten[] = "SELECT applied_private_rewritten";
+    struct fake_db db = { .filename = "/tmp/applied-privacy-smoke.db" };
+
+    reset_fault_state();
+    obs_log_rewrite_applied(
+        OBS_MODE_PLEX_FTS, (sqlite3 *)&db,
+        source, strlen(source), rewritten, strlen(rewritten)
+    );
+    free_fake_clientdata(&db);
+    return 0;
+}
+
+static int child_shadow_unregistered(void) {
+    struct fake_db db = { .filename = "/tmp/shadow-unregistered-smoke.db" };
+
+    reset_fault_state();
+    obs_log_rewrite_shadowed(
+        OBS_MODE_NONE, (sqlite3 *)&db,
+        "SELECT shadow_invalid", strlen("SELECT shadow_invalid"),
+        "SELECT shadow_invalid_rewritten",
+        strlen("SELECT shadow_invalid_rewritten")
+    );
+    obs_log_rewrite_shadowed(
+        OBS_MODE_NONE, (sqlite3 *)&db,
+        "SELECT shadow_invalid_again", strlen("SELECT shadow_invalid_again"),
+        "SELECT shadow_invalid_rewritten_again",
+        strlen("SELECT shadow_invalid_rewritten_again")
+    );
+    return 0;
+}
+
+static int child_shadow_announce(void) {
+    sqlite3 *db = NULL;
+    static const uint16_t path16[] = {'t', 'e', 's', 't', 0};
+
+    if (sqlite3_open("test", &db) != SQLITE_OK) return 1;
+    if (sqlite3_open_v2("test", &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        return 1;
+    }
+    if (sqlite3_open16(path16, &db) != SQLITE_OK) return 1;
+    return 0;
+}
+
 static int child_applied_corr_cap(void) {
     struct fake_db db = { .filename = "/tmp/applied-corr-cap-smoke.db" };
     char source[64];
@@ -1187,6 +1268,24 @@ int main(int argc, char **argv) {
         "SQLITE3_DISABLE_OBSERVABILITY=1",
         NULL
     };
+    char *env_shadow_on[] = {
+        "SQLITE3_DISABLE_SHADOW_MODE=0",
+        NULL
+    };
+    char *env_shadow_privacy[] = {
+        "SQLITE3_DISABLE_SHADOW_MODE=0",
+        "SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1",
+        NULL
+    };
+    char *env_applied_privacy[] = {
+        "SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1",
+        NULL
+    };
+    char *env_shadow_obs_disabled[] = {
+        "SQLITE3_DISABLE_SHADOW_MODE=0",
+        "SQLITE3_DISABLE_OBSERVABILITY=1",
+        NULL
+    };
     char *out;
 
     if (argc == 2 && strcmp(argv[1], "child-default") == 0) return child_default();
@@ -1240,6 +1339,21 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "child-applied-sampling") == 0) {
         return child_applied_sampling();
+    }
+    if (argc == 2 && strcmp(argv[1], "child-shadow-sampling") == 0) {
+        return child_shadow_sampling();
+    }
+    if (argc == 2 && strcmp(argv[1], "child-shadow-privacy") == 0) {
+        return child_shadow_privacy();
+    }
+    if (argc == 2 && strcmp(argv[1], "child-applied-privacy") == 0) {
+        return child_applied_privacy();
+    }
+    if (argc == 2 && strcmp(argv[1], "child-shadow-unregistered") == 0) {
+        return child_shadow_unregistered();
+    }
+    if (argc == 2 && strcmp(argv[1], "child-shadow-announce") == 0) {
+        return child_shadow_announce();
     }
     if (argc == 2 && strcmp(argv[1], "child-applied-corr-cap") == 0) {
         return child_applied_corr_cap();
@@ -1565,6 +1679,71 @@ int main(int argc, char **argv) {
     require_contains("applied periodic sample", out, "sample=periodic count=1024");
     require_contains("applied periodic source", out, "source_sql=\"SELECT source_a\"");
     require_contains("applied periodic rewritten", out, "sql=\"SELECT rewritten_a\"");
+    free(out);
+
+    out = run_child_capture(argv[0], "child-shadow-sampling", env_shadow_on);
+    require_occurrences(
+        "shadow sampling output", out, "event=rewrite_shadowed", 3
+    );
+    require_contains("shadow first sample", out, "sample=first count=1");
+    require_contains("shadow new sample", out, "sample=new count=2");
+    require_contains(
+        "shadow new source", out, "source_sql=\"SELECT shadow_source_b\""
+    );
+    require_contains(
+        "shadow new candidate", out, "sql=\"SELECT shadow_rewritten_b\""
+    );
+    require_absent("shadow repeated corr", out, "sample=new count=3");
+    require_contains("shadow periodic sample", out, "sample=periodic count=1024");
+    require_absent("shadow emitted applied", out, "event=rewrite_applied");
+    free(out);
+
+    out = run_child_capture(argv[0], "child-shadow-privacy", env_shadow_privacy);
+    require_occurrences(
+        "shadow privacy output", out,
+        "event=rewrite_shadowed target=plex mode=fts+tag_type", 1
+    );
+    require_absent("shadow privacy source", out, "source_sql=");
+    require_absent("shadow privacy candidate", out, " sql=");
+    free(out);
+
+    out = run_child_capture(argv[0], "child-applied-privacy", env_applied_privacy);
+    require_occurrences(
+        "applied privacy control", out,
+        "event=rewrite_applied target=plex mode=fts+tag_type", 1
+    );
+    require_absent("applied privacy source", out, "source_sql=");
+    require_absent("applied privacy candidate", out, " sql=");
+    free(out);
+
+    out = run_child_capture(argv[0], "child-shadow-unregistered", env_shadow_on);
+    require_occurrences(
+        "shadow unregistered one-shot", out,
+        "event=obs_mode_unregistered mode_id=0 site=rewrite_shadowed", 1
+    );
+    require_absent("shadow unregistered record", out, "event=rewrite_shadowed");
+    free(out);
+
+    out = run_child_capture(argv[0], "child-shadow-announce", env_shadow_on);
+    require_occurrences(
+        "shadow announce", out,
+        " observability event=rewrite_shadow_mode state=on", 1
+    );
+    free(out);
+
+    out = run_child_capture(argv[0], "child-shadow-announce", env_default);
+    require_absent(
+        "shadow announce unset control", out, "event=rewrite_shadow_mode"
+    );
+    free(out);
+
+    out = run_child_capture(
+        argv[0], "child-shadow-announce", env_shadow_obs_disabled
+    );
+    require_absent(
+        "shadow announce observability disabled", out,
+        "event=rewrite_shadow_mode"
+    );
     free(out);
 
     out = run_child_capture(argv[0], "child-applied-corr-cap", env_default);

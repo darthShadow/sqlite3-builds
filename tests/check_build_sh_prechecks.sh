@@ -9,9 +9,11 @@ set -eu
 # MIMALLOC_SHA512 default so the existing precheck string is reachable.
 
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+good_version="$(sed -n 's/^MIMALLOC_VERSION="\${MIMALLOC_VERSION:-\([^"]*\)}"$/\1/p' "$repo_root/build/Build.sh")"
+good_url="$(sed -n 's/^MIMALLOC_URL="\${MIMALLOC_URL:-\([^"]*\)}"$/\1/p' "$repo_root/build/Build.sh")"
 good_sha="$(sed -n 's/^MIMALLOC_SHA512="\${MIMALLOC_SHA512:-\([a-f0-9]\{128\}\)}"$/\1/p' "$repo_root/build/Build.sh")"
-if [ -z "$good_sha" ] || [ "${#good_sha}" -ne 128 ]; then
-  echo "FATAL: could not extract MIMALLOC_SHA512 default from build/Build.sh" >&2
+if [ -z "$good_version" ] || [ -z "$good_url" ] || [ -z "$good_sha" ] || [ "${#good_sha}" -ne 128 ]; then
+  echo "FATAL: could not extract mimalloc defaults from build/Build.sh" >&2
   exit 1
 fi
 
@@ -92,8 +94,8 @@ assert_expected() {
   cd "$tmpdir"
   stderr="$tmpdir/stderr"
   if env -i PATH="$PATH" \
-    MIMALLOC_VERSION=3.3.2 \
-    MIMALLOC_URL=https://github.com/microsoft/mimalloc/archive/refs/tags/v3.3.2.tar.gz \
+    MIMALLOC_VERSION="$good_version" \
+    MIMALLOC_URL="$good_url" \
     SQLITE_AMALG_SHA3_256=dummy \
     /bin/sh "$tmpdir/Build.sh" --target=library sqlite-amalgamation-test.zip \
     2>"$stderr"; then
@@ -142,8 +144,8 @@ assert_expected() {
   cd "$tmpdir"
   stderr="$tmpdir/stderr"
   if env -i PATH="$PATH" \
-    MIMALLOC_VERSION=3.3.2 \
-    MIMALLOC_URL=https://github.com/microsoft/mimalloc/archive/refs/tags/v3.3.2.tar.gz \
+    MIMALLOC_VERSION="$good_version" \
+    MIMALLOC_URL="$good_url" \
     MIMALLOC_SHA512="$good_sha" \
     MIMALLOC_SENTINEL="$tmpdir/SHA512" \
     MIMALLOC_OBJ="$missing_obj" \

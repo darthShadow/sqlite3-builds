@@ -620,7 +620,8 @@ static int run_child_process_case(
 static int run_analysis_limit_trace_case(
     const char *self_path,
     const char *case_name,
-    const char *autopragma_disable
+    const char *autopragma_disable,
+    const char *shadow_value
 ) {
     const child_env env[] = {
         {"SQLITE3_DISABLE_STMT_TRACE", "0"},
@@ -628,6 +629,7 @@ static int run_analysis_limit_trace_case(
         {"SQLITE3_DISABLE_OBSERVABILITY", NULL},
         {"SQLITE3_DISABLE_SLOW_QUERY", "1"},
         {"SQLITE3_DISABLE_RUNTIME_OPTIMIZE", NULL},
+        {"SQLITE3_DISABLE_SHADOW_MODE", shadow_value},
     };
     return run_child_process_case(
         self_path,
@@ -652,6 +654,13 @@ static int run_named_child_case(const char *case_name) {
             0
         );
     }
+    if (strcmp(case_name, "shadow-enabled") == 0) {
+        return run_analysis_limit_open_trace_child_case(
+            "shadow-enabled",
+            "/tmp/shadow-enabled-library.db",
+            1
+        );
+    }
     fprintf(stderr, "unknown child case: %s\n", case_name);
     return 0;
 }
@@ -674,12 +683,20 @@ int main(int argc, char **argv) {
     failures += !run_analysis_limit_trace_case(
         argv[0],
         "analysis-limit-open-trace-active",
+        NULL,
         NULL
     );
     failures += !run_analysis_limit_trace_case(
         argv[0],
         "analysis-limit-open-trace-disabled",
-        "1"
+        "1",
+        NULL
+    );
+    failures += !run_analysis_limit_trace_case(
+        argv[0],
+        "shadow-enabled",
+        NULL,
+        "0"
     );
     failures += !run_rw_case("filter-hit-emby", "/tmp/library.db", EXPECT_ACTIVE);
     failures += !run_rw_case("filter-hit-jf", "/tmp/jellyfin.db", EXPECT_ACTIVE);

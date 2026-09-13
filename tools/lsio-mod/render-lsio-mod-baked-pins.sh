@@ -81,9 +81,24 @@ valid_mod() {
 
 valid_status() {
   case "$1" in
-    supported|unsupported|pending_pool_review) return 0 ;;
+    supported|shadow_eligible|unsupported|pending_pool_review) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+is_active_status() {
+  case "$1" in
+    supported|shadow_eligible) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+valid_compat_group() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+valid_source_id() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [0-9a-f]{64}$ ]]
 }
 
 valid_curated_detect_role() {
@@ -178,21 +193,21 @@ tmp="${output}.tmp.$$"
 derived_pms_tmp="${output}.pms-derived.$$"
 trap 'rm -f "$tmp" "$derived_pms_tmp"' EXIT
 
-declare -a support_ids support_groups artifact_arches pool_records
-declare -A group_mod group_artifact_stem group_sqlite_guard
-declare -A support_image_ref support_compat support_review supported_server support_group_seen
+declare -a support_ids support_groups pending_ids artifact_arches pool_records
+declare -A group_mod group_artifact_stem
+declare -A support_image_ref support_compat support_review support_status support_source_id known_server support_group_seen
 declare -A artifact_name artifact_path artifact_target artifact_sha
 declare -A artifact_arch_seen artifact_group_has_v2 artifact_group_has_v3
 declare -A detect_line detect_sha detect_path pre_path pre_sha pre_digest pre_image_ref
-declare -A baseline_pre_sha_by_fragment_key pre_digest_override icu_runtime_sha review_approved review_count
+declare -A baseline_pre_sha_by_fragment_key pre_digest_override icu_runtime_count icu_runtime_image icu_runtime_path icu_runtime_group icu_runtime_sha review_approved review_count
 declare -A pool_count group_arch_target_path group_arch_target_warned group_arch_artifact_sha
 declare -A plex_pms_pristine_path
 plex_source_id_new=""
 
 load_compat_groups() {
-  local line_no compat row_mod build_variant artifact_stem sqlite_guard icu_version icu_sha linked smoke extra
+  local line_no compat row_mod build_variant artifact_stem icu_version icu_sha linked smoke extra
   line_no=0
-  while IFS=$'\t' read -r compat row_mod build_variant artifact_stem sqlite_guard icu_version icu_sha linked smoke extra || [ -n "${compat:-}" ]; do
+  while IFS=$'\t' read -r compat row_mod build_variant artifact_stem icu_version icu_sha linked smoke extra || [ -n "${compat:-}" ]; do
     line_no=$((line_no + 1))
     compat="${compat%$'\r'}"
     case "$compat" in
@@ -200,12 +215,12 @@ load_compat_groups() {
       compat_group) continue ;;
     esac
     [ -z "${extra:-}" ] || fatal "malformed compat group row at line $line_no"
-    require_nonempty_fields "compat group row at line $line_no" "$compat" "$row_mod" "$build_variant" "$artifact_stem" "$sqlite_guard" "$icu_version" "$icu_sha" "$linked" "$smoke"
+    require_nonempty_fields "compat group row at line $line_no" "$compat" "$row_mod" "$build_variant" "$artifact_stem" "$icu_version" "$icu_sha" "$linked" "$smoke"
+    valid_compat_group "$compat" || fatal "invalid compat group at line $line_no: $compat"
     valid_mod "$row_mod" || fatal "invalid compat group mod at line $line_no: $row_mod"
     [ -z "${group_mod[$compat]:-}" ] || fatal "duplicate compat group: $compat"
     group_mod[$compat]="$row_mod"
     group_artifact_stem[$compat]="$artifact_stem"
-    group_sqlite_guard[$compat]="$sqlite_guard"
     if [ "$row_mod" = "plex" ]; then
       [ "$linked" = "libicuucplex.so.69;libicui18nplex.so.69;libicudataplex.so.69" ] || fatal "unsupported Plex ICU soname set for $compat: $linked"
     fi
@@ -224,7 +239,7 @@ $input
 EOF_PMS_INPUT
     [ -z "${extra:-}" ] || fatal "malformed --plex-pms-pristine: $input"
     require_nonempty_fields "--plex-pms-pristine" "$server_id" "$arch" "$path"
-    [ -n "${supported_server[$server_id]:-}" ] || fatal "Plex PMS input references unsupported server_id: $server_id"
+    [ -n "${known_server[$server_id]:-}" ] || fatal "Plex PMS input references unknown server_id: $server_id"
     valid_arch "$arch" || fatal "unsupported Plex PMS input arch: $arch"
     [ -n "${artifact_arch_seen[$arch]:-}" ] || fatal "Plex PMS input arch is not rendered: $arch"
     [ -f "$path" ] || fatal "missing Plex PMS pristine input file: $path"
@@ -235,9 +250,9 @@ EOF_PMS_INPUT
 }
 
 load_support() {
-  local line_no row_mod server_id image_ref compat status review_ref notes extra
+  local line_no row_mod server_id image_ref compat status review_ref notes bundled_sqlite_source_id extra
   line_no=0
-  while IFS=$'\t' read -r row_mod server_id image_ref compat status review_ref notes extra || [ -n "${row_mod:-}" ]; do
+  while IFS=$'\t' read -r row_mod server_id image_ref compat status review_ref notes bundled_sqlite_source_id extra || [ -n "${row_mod:-}" ]; do
     line_no=$((line_no + 1))
     row_mod="${row_mod%$'\r'}"
     case "$row_mod" in
@@ -245,25 +260,40 @@ load_support() {
       mod) continue ;;
     esac
     [ -z "${extra:-}" ] || fatal "malformed runtime support row at line $line_no"
-    require_nonempty_fields "runtime support row at line $line_no" "$row_mod" "$server_id" "$image_ref" "$compat" "$status" "$review_ref" "$notes"
+    require_nonempty_fields "runtime support row at line $line_no" "$row_mod" "$server_id" "$image_ref" "$compat" "$status" "$review_ref" "$notes" "$bundled_sqlite_source_id"
     valid_mod "$row_mod" || fatal "invalid runtime support mod at line $line_no: $row_mod"
     valid_status "$status" || fatal "invalid runtime support status at line $line_no: $status"
     [ -n "${group_mod[$compat]:-}" ] || fatal "runtime support references unknown compat group at line $line_no: $compat"
     [ "${group_mod[$compat]}" = "$row_mod" ] || fatal "runtime support compat group/mod mismatch at line $line_no: $compat"
-    [ "$row_mod" = "$mod" ] || continue
-    [ "$status" = "supported" ] || continue
-    [ -z "${supported_server[$server_id]:-}" ] || fatal "duplicate supported server_id: $server_id"
-    if [ -z "${support_group_seen[$compat]:-}" ]; then
-      support_group_seen[$compat]=1
-      support_groups+=("$compat")
+    if [ "$row_mod" = "plex" ]; then
+      if is_active_status "$status"; then
+        valid_source_id "$bundled_sqlite_source_id" || fatal "active Plex runtime support row needs an 84-byte bundled SQLite source id: $server_id"
+      elif [ "$bundled_sqlite_source_id" != "-" ]; then
+        valid_source_id "$bundled_sqlite_source_id" || fatal "invalid Plex bundled SQLite source id: $server_id"
+      fi
+    elif [ "$bundled_sqlite_source_id" != "-" ]; then
+      fatal "Emby runtime support row must use - bundled SQLite source id: $server_id"
     fi
-    supported_server[$server_id]=1
-    support_ids+=("$server_id")
+    [ "$row_mod" = "$mod" ] || continue
+    [ -z "${known_server[$server_id]:-}" ] || fatal "duplicate active server_id: $server_id"
+    known_server[$server_id]=1
     support_image_ref[$server_id]="$image_ref"
     support_compat[$server_id]="$compat"
     support_review[$server_id]="$review_ref"
+    support_status[$server_id]="$status"
+    support_source_id[$server_id]="$bundled_sqlite_source_id"
+    if [ "$status" = "pending_pool_review" ]; then
+      pending_ids+=("$server_id")
+    fi
+    if { is_active_status "$status" || [ "$status" = "pending_pool_review" ]; } && [ -z "${support_group_seen[$compat]:-}" ]; then
+      support_group_seen[$compat]=1
+      support_groups+=("$compat")
+    fi
+    is_active_status "$status" || continue
+    support_ids+=("$server_id")
   done < "$runtime_support"
-  [ "${#support_ids[@]}" -gt 0 ] || fatal "no supported runtime rows for mod: $mod"
+  [ -n "${support_ids[*]-}" ] ||
+    fatal "no active runtime rows in supported/shadow_eligible window for mod: $mod"
 }
 
 parse_artifacts() {
@@ -373,7 +403,7 @@ load_runtime_baselines() {
     case "$kind" in
       detect)
         [ "$row_mod" = "$mod" ] || continue
-        [ -n "${supported_server[$server_id]:-}" ] || continue
+        [ -n "${known_server[$server_id]:-}" ] || continue
         valid_curated_detect_role "$row_mod" "$role" || fatal "invalid detect role at line $line_no: $role"
         key="$server_id|$arch|$role"
         [ -z "${detect_line[$key]:-}" ] || fatal "duplicate detect baseline: $key"
@@ -383,7 +413,7 @@ load_runtime_baselines() {
         ;;
       pre)
         [ "$row_mod" = "$mod" ] || continue
-        [ -n "${supported_server[$server_id]:-}" ] || continue
+        [ -n "${known_server[$server_id]:-}" ] || continue
         valid_pre_role "$row_mod" "$role" || fatal "invalid pre role at line $line_no: $role"
         [ "$image_ref" = "${support_image_ref[$server_id]}" ] || fatal "pre image_ref mismatch for $server_id $arch $role"
         key="$server_id|$arch|$role"
@@ -413,14 +443,23 @@ load_runtime_baselines() {
         ;;
       icu-runtime)
         [ "$mod" = "plex" ] || continue
-        [ "$row_mod" = "-" ] || fatal "icu-runtime row has unexpected mod at line $line_no: $row_mod"
-        [ "$icu_role" = "linked" ] || continue
+        [ "$row_mod" = "plex" ] || fatal "icu-runtime row has unexpected mod at line $line_no: $row_mod"
+        [ -n "${known_server[$server_id]:-}" ] || fatal "icu-runtime row references unknown server at line $line_no: $server_id"
+        [ "$role" = "-" ] || fatal "icu-runtime row has unexpected role at line $line_no: $role"
+        [ "$image_ref" = "${support_image_ref[$server_id]}" ] || fatal "version ICU runtime baseline mismatch: server_id=$server_id arch=$arch soname=$soname field=image_ref"
+        [ "$icu_role" = "linked" ] || fatal "icu-runtime row has unexpected ICU role at line $line_no: $icu_role"
         [ -n "${group_mod[$compat]:-}" ] || fatal "icu-runtime references unknown compat group at line $line_no: $compat"
-        [ "${group_mod[$compat]}" = "plex" ] || continue
+        [ "${group_mod[$compat]}" = "plex" ] || fatal "icu-runtime references non-Plex compat group at line $line_no: $compat"
         valid_plex_icu_soname "$soname" || fatal "invalid icu-runtime soname at line $line_no: $soname"
-        key="$compat|$arch|$soname"
-        [ -z "${icu_runtime_sha[$key]:-}" ] || fatal "duplicate icu-runtime baseline: $key"
-        icu_runtime_sha[$key]="$sha"
+        key="$server_id|$arch|$soname"
+        icu_runtime_count[$key]=$((${icu_runtime_count[$key]:-0} + 1))
+        [ "${icu_runtime_count[$key]}" -eq 1 ] || fatal "duplicate icu-runtime tuple at line $line_no: $server_id $arch $soname"
+        if [ "${icu_runtime_count[$key]}" -eq 1 ]; then
+          icu_runtime_image[$key]="$image_ref"
+          icu_runtime_path[$key]="$file_path"
+          icu_runtime_group[$key]="$compat"
+          icu_runtime_sha[$key]="$sha"
+        fi
         ;;
       *)
         fatal "unknown runtime baseline kind at line $line_no: $kind"
@@ -476,7 +515,7 @@ load_pool_reviews() {
     esac
     [ -z "${site_extra:-}" ] || fatal "malformed pool-site row at line $site_line_no"
     require_nonempty_fields "pool-site row at line $site_line_no" "$site_server_id" "$site_arch" "$site_binary_path" "$site_baseline_sha" "$site_label" "$site_offset" "$site_write_seek" "$site_original_hex" "$site_patched_hex"
-    [ -n "${supported_server[$site_server_id]:-}" ] || continue
+    [ -n "${known_server[$site_server_id]:-}" ] || continue
     site_key="$site_server_id|$site_arch|$site_binary_path|$site_label|$site_offset"
     [ -z "${site_identity_seen[$site_key]:-}" ] || fatal "duplicate pool-site review key at line $site_line_no: $site_server_id $site_arch $site_binary_path $site_label $site_offset"
     site_identity_seen[$site_key]=1
@@ -499,7 +538,7 @@ load_pool_reviews() {
     [[ "$write_seek" =~ ^[0-9]+$ ]] || fatal "invalid pool review write_seek at line $line_no: $write_seek"
     valid_hex_context "$original_hex" || fatal "invalid pool review original_hex at line $line_no: $original_hex"
     valid_hex_context "$patched_hex" || fatal "invalid pool review patched_hex at line $line_no: $patched_hex"
-    [ -n "${supported_server[$server_id]:-}" ] || continue
+    [ -n "${known_server[$server_id]:-}" ] || continue
     site_key="$server_id|$arch|$binary_path|$label|$offset"
     [ -n "${site_identity_seen[$site_key]:-}" ] || fatal "pool review has no pool-site row for $server_id $arch $binary_path $label $offset"
     [ "$review_ref" = "${support_review[$server_id]}" ] || fatal "pool review_ref mismatch for $server_id $arch $binary_path $label $offset"
@@ -542,7 +581,7 @@ load_pool_sites() {
     [ "$delta" -ge 0 ] || fatal "pool-site write_seek before offset at line $line_no"
     [ "$delta" -le 15 ] || fatal "pool-site write_seek out of range at line $line_no"
     pool_site_context_matches_write "$original_hex" "$patched_hex" "$delta" || fatal "pool-site patched_hex must differ from original_hex at exactly write_seek-offset byte at line $line_no"
-    [ -n "${supported_server[$server_id]:-}" ] || continue
+    [ -n "${known_server[$server_id]:-}" ] || continue
     pms_key="$server_id|$arch|plex_pms:pristine"
     scanner_key="$server_id|$arch|plex_scanner:pristine"
     pristine_sha=""
@@ -605,9 +644,9 @@ derive_plex_pms_detector_sha() {
   valid_sha256 "$actual_pristine_sha" || fatal "invalid Plex pristine PMS SHA for $server_id $arch: $actual_pristine_sha"
   [ "$actual_pristine_sha" = "$expected_pristine_sha" ] || fatal "Plex pristine PMS SHA mismatch for $server_id $arch: expected $expected_pristine_sha got $actual_pristine_sha"
 
-  source_id_old="${group_sqlite_guard[$compat]:-}"
-  [ "${#source_id_old}" -eq 84 ] || fatal "Plex OLD source id is not 84 bytes for compat_group=$compat"
-  [ "$source_id_old" != "$plex_source_id_new" ] || fatal "Plex OLD and NEW source ids are identical for compat_group=$compat"
+  source_id_old="${support_source_id[$server_id]:-}"
+  [ "${#source_id_old}" -eq 84 ] || fatal "Plex OLD source id is not 84 bytes for server_id=$server_id"
+  [ "$source_id_old" != "$plex_source_id_new" ] || fatal "Plex OLD and NEW source ids are identical for server_id=$server_id"
   old_matches="$(plex_patch_source_id_matches "$input_path" "$source_id_old")"
   old_count="$(printf '%s\n' "$old_matches" | plex_patch_match_count)"
   [ "$old_count" -eq 1 ] || fatal "Plex pristine PMS OLD source-id match count for $server_id $arch: expected 1 got $old_count"
@@ -661,7 +700,7 @@ derive_plex_pms_detector_shas() {
 }
 
 require_tuple() {
-  local server_id arch compat role key target_key target_path soname pms_path scanner_path
+  local server_id arch compat role key icu_key target_key target_path soname pms_path scanner_path
   local artifact_key artifact_target_path artifact_group_sha first_target first_sha
   server_id="$1"
   arch="$2"
@@ -712,13 +751,45 @@ require_tuple() {
       role="plex_icu_linked:${soname}"
       key="$server_id|$arch|$role"
       [ -n "${pre_path[$key]:-}" ] || fatal "missing Plex ICU baseline: server_id=$server_id arch=$arch soname=$soname"
-      [ "${icu_runtime_sha[$compat|$arch|$soname]:-}" = "${pre_sha[$key]}" ] || fatal "Plex ICU runtime baseline mismatch: compat=$compat arch=$arch soname=$soname"
+      icu_key="$server_id|$arch|$soname"
+      [ "${icu_runtime_count[$icu_key]:-0}" -eq 1 ] || fatal "expected exactly one version ICU runtime baseline: server_id=$server_id arch=$arch soname=$soname"
+      [ "${icu_runtime_image[$icu_key]:-}" = "${pre_image_ref[$key]}" ] &&
+        [ "${icu_runtime_path[$icu_key]:-}" = "${pre_path[$key]}" ] &&
+        [ "${icu_runtime_group[$icu_key]:-}" = "$compat" ] &&
+        [ "${pre_path[$key]##*/}" = "$soname" ] &&
+        [ "${icu_runtime_sha[$icu_key]:-}" = "${pre_sha[$key]}" ] ||
+        fatal "version ICU runtime baseline mismatch: server_id=$server_id arch=$arch soname=$soname"
     done
     pms_path="${detect_path[$server_id|$arch|plex_pms:pristine]}"
     scanner_path="${detect_path[$server_id|$arch|plex_scanner:pristine]}"
     [ "${pool_count[$server_id|$arch|$pms_path]:-0}" -gt 0 ] || fatal "missing Plex pool-site rows: server_id=$server_id arch=$arch path=$pms_path"
     [ "${pool_count[$server_id|$arch|$scanner_path]:-0}" -gt 0 ] || fatal "missing Plex pool-site rows: server_id=$server_id arch=$arch path=$scanner_path"
   fi
+}
+
+reject_complete_pending_plex() {
+  local server_id arch role key soname pms_path scanner_path complete
+  [ "$mod" = "plex" ] || return 0
+  for server_id in "${pending_ids[@]}"; do
+    valid_source_id "${support_source_id[$server_id]:-}" || continue
+    complete=1
+    for arch in "${artifact_arches[@]}"; do
+      for role in plex_pms:pristine plex_pms:patched plex_scanner:pristine plex_scanner:patched; do
+        [ -n "${detect_line[$server_id|$arch|$role]:-}" ] || complete=0
+      done
+      [ -n "${pre_path[$server_id|$arch|target_sqlite]:-}" ] || complete=0
+      for soname in libicuucplex.so.69 libicui18nplex.so.69 libicudataplex.so.69; do
+        key="$server_id|$arch|plex_icu_linked:${soname}"
+        [ -n "${pre_path[$key]:-}" ] || complete=0
+        [ "${icu_runtime_count[$server_id|$arch|$soname]:-0}" -eq 1 ] || complete=0
+      done
+      pms_path="${detect_path[$server_id|$arch|plex_pms:pristine]:-}"
+      scanner_path="${detect_path[$server_id|$arch|plex_scanner:pristine]:-}"
+      [ -n "$pms_path" ] && [ "${pool_count[$server_id|$arch|$pms_path]:-0}" -gt 0 ] || complete=0
+      [ -n "$scanner_path" ] && [ "${pool_count[$server_id|$arch|$scanner_path]:-0}" -gt 0 ] || complete=0
+    done
+    [ "$complete" -eq 0 ] || fatal "pending_pool_review has complete evidence: $server_id"
+  done
 }
 
 emit_pre_row() {
@@ -760,13 +831,14 @@ load_runtime_baselines
 load_pre_fragments
 load_pool_reviews
 load_pool_sites
+reject_complete_pending_plex
 validate_artifacts
 load_plex_derivation_contract
 derive_plex_pms_detector_shas
 
 {
-  printf '# baked-pins schema=3\n'
-  printf 'meta|3|release_tag|%s|generated_at|%s\n' "$release_tag" "$generated_at"
+  printf '# baked-pins schema=4\n'
+  printf 'meta|4|release_tag|%s|generated_at|%s\n' "$release_tag" "$generated_at"
 
   for server_id in "${support_ids[@]}"; do
     compat="${support_compat[$server_id]}"
@@ -786,8 +858,13 @@ derive_plex_pms_detector_shas
           ;;
       esac
 
-      printf 'artifact|1|%s|%s|%s|%s|artifacts/%s/%s/libsqlite3.so|%s|%s\n' \
-        "$mod" "$server_id" "$arch" "$compat" "$arch" "$compat" "${pre_path[$server_id|$arch|target_sqlite]}" "${artifact_sha[$arch|$compat]}"
+      printf 'artifact|2|%s|%s|%s|%s|artifacts/%s/%s/libsqlite3.so|%s|%s|%s\n' \
+        "$mod" "$server_id" "$arch" "$compat" "$arch" "$compat" "${pre_path[$server_id|$arch|target_sqlite]}" "${artifact_sha[$arch|$compat]}" "${support_status[$server_id]}"
+
+      if [ "$mod" = "plex" ]; then
+        printf 'source-id|1|plex|%s|%s|%s|%s\n' \
+          "$server_id" "$arch" "${support_source_id[$server_id]}" "$plex_source_id_new"
+      fi
 
       emit_pre_row "$server_id" "$arch" target_sqlite
       if [ "$mod" = "plex" ]; then

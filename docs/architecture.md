@@ -32,7 +32,7 @@ host application loads SQLite by handle rather than by symbol interposition.
 | `docker-build-base/ubuntu-toolchain-r-test.asc` | Vendored `ubuntu-toolchain-r/test` signing key used by the generic build-base image. |
 | `docker-library/Dockerfile` | Shared-library build image: dynamic `BASE_IMAGE` for the generic variant and LSIO Alpine/musl for the Plex variant. |
 | `docs/extending.md` | Cold-start runbook for adding runtime versions, compatibility groups, pool sites, and releases. |
-| `docs/baked-pins-schema.md` | Current schema v3 `baked-pins.txt` contract, validator reject list, and runtime keying rules. |
+| `docs/baked-pins-schema.md` | Current schema v4 `baked-pins.txt` contract, validator reject list, and runtime keying rules. |
 | `docs/architecture.md` | Repository architecture index and overview with links to focused architecture documents. |
 | `docs/architecture/build.md` | Build inputs, build pipeline, and compile profile architecture. |
 | `docs/architecture/rewrite-engine.md` | PRAGMA injection, runtime optimize, and Plex/Emby rewrite architecture. |
@@ -67,7 +67,7 @@ host application loads SQLite by handle rather than by symbol interposition.
 | `tests/emby_fts_rewrite_prepare_bench.c` | Advisory prepare-cost bench for default-on-select, enabled-nontarget-select, enabled-emby-miss, enabled-emby-large-miss, enabled-all-large-miss, enabled-emby-match, and enabled-emby-exec-miss Emby rewrite paths. |
 | `tests/fixtures/emby-fts-rewrite/` | Raw Emby search statement fixtures and expected prepare-wrapper output for smoke and manual host-gate checks. |
 | `tests/fixtures/plex-fts-rewrite/` | Raw Plex On-Deck statement fixtures and expected prepare-wrapper output for smoke checks. |
-| `tests/render_lsio_mod_baked_pins_test.sh` | Unit tests for `tools/lsio-mod/render-lsio-mod-baked-pins.sh`: schema v3 metadata, detector, artifact, pre, Plex pool-site, unsupported rows, and malformed-input rejection. |
+| `tests/render_lsio_mod_baked_pins_test.sh` | Unit tests for `tools/lsio-mod/render-lsio-mod-baked-pins.sh`: schema v4 metadata, detector, artifact, pre, Plex pool-site, source-id, unsupported rows, and malformed-input rejection. |
 | `tests/cont_init_fragments_test.sh` | Static and unit checks for LSIO mod runtime fragments, phase-script shebangs, no custom env-var surface, and Plex ICU read-only posture. |
 | `tests/plex_source_id_patch_test.sh` | Unit tests for the PMS single-replace pool-site/source-id patch, idempotence, drift and failure paths, backup preservation, and Plex ICU read-only posture. |
 | `tests/sqlite_build_workflow_mod_only_test.sh` | Static workflow check for the `preflight` / `build-cli` / `build-generic` / `build-plex` job split and producer-owned smokes, minimal release assets, rendered release-notes wiring, and split `mod-build` / `mod-publish` jobs. |
@@ -128,7 +128,7 @@ Two shared-library variants are built from the same source tree.
 
 The intentional variant delta is ICU support for Plex.
 
-Both library variants also link mimalloc v3.3.2 by link-time interposition;
+Both library variants also link mimalloc v3.5.1 by link-time interposition;
 the static CLI remains on the platform allocator.
 
 Everything else is shared: the SQLite amalgamation pin, `src/auto_extension.c`,
@@ -270,15 +270,23 @@ M-series invariants:
 
 Baked pin manifest:
 
-- `baked-pins.txt` uses schema v3 with metadata row
-  `meta|3|release_tag|<tag>|generated_at|<iso8601-utc>`.
-- It contains `detect`, `artifact`, `pre`, `pool-site`, and `unsupported` rows.
-- `artifact` rows use
+- `baked-pins.txt` uses schema v4 with metadata row
+  `meta|4|release_tag|<tag>|generated_at|<iso8601-utc>`.
+- It contains `detect|1`, `artifact|2`, `pre|2`, `pool-site|1`,
+  `source-id|1`, and `unsupported|1` rows.
+- `artifact|2|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>|<support_status>`
+  binds each active tuple to a `supported` or `shadow_eligible` artifact.
+- `source-id|1|plex|<server_id>|<arch>|<old_source_id>|<new_source_id>`
+  binds Plex's bundled and replacement source ids to the selected version.
+- Artifact paths are exactly
   `artifacts/<arch>/<compat_group>/libsqlite3.so`.
 - Per-version detector selection chooses the server id before target-specific
   verification or mutation.
 - Missing image digest evidence for a supported runtime image is a CI failure.
 - Runtime SHA mismatch has no bypass environment variable.
+- Shadow mode runs only after candidate preparation verifies the rewrite. It
+  logs `rewrite_shadowed`, finalizes the candidate, and prepares original SQL.
+- Shadow mode never bypasses detector, target, artifact, ICU, pool-site, review, source-id, or SHA gates.
 - LSIO mod images are the authoritative SQLite replacement artifact for a
   release tag.
 

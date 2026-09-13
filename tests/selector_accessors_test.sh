@@ -13,7 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-template="tests/fixtures/manifest-v3.template"
+template="tests/fixtures/manifest-v4.template"
 arch="linux-x86_64-v3"
 staged_root="$tmp_root/staged"
 mod_root="$staged_root/opt/sqlite3-lsio-mod"
@@ -223,6 +223,12 @@ assert_accessor_output \
   "plex-artifact-row" \
   "icu69|artifacts/$arch/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_artifact_sha"
 
+capture_accessor "plex-artifact-status" selected_artifact_status "plex" "$arch" "$manifest" "$plex_server_id"
+assert_accessor_output "plex-artifact-status" "supported"
+
+capture_accessor "plex-source-id-row" selected_source_id_row "plex" "$arch" "$manifest" "$plex_server_id"
+assert_accessor_output "plex-source-id-row" "2022-09-29 15:55:41 a29f9949895322123f7c38fbe94c649a9d6e6c9cd0c3b41c96d694552f26b309|2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc"
+
 capture_accessor "plex-target-sqlite-pre" selected_pre_sha256 "plex" "$arch" "$manifest" "$plex_server_id" "target_sqlite"
 assert_accessor_output "plex-target-sqlite-pre" "$plex_target_sha"
 
@@ -254,6 +260,18 @@ capture_accessor "emby-artifact-row" selected_artifact_row "emby" "$arch" "$mani
 assert_accessor_output \
   "emby-artifact-row" \
   "generic|artifacts/$arch/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_artifact_sha"
+
+capture_accessor "emby-artifact-status" selected_artifact_status "emby" "$arch" "$manifest" "$emby_server_id"
+assert_accessor_output "emby-artifact-status" "supported"
+
+capture_accessor "emby-source-id-row" selected_source_id_row "emby" "$arch" "$manifest" "$emby_server_id"
+assert_accessor_missing "emby-source-id-row"
+
+capture_accessor "wrong-arch-source-id-row" selected_source_id_row "plex" "linux-arm64" "$manifest" "$plex_server_id"
+assert_accessor_missing "wrong-arch-source-id-row"
+
+capture_accessor "wrong-server-source-id-row" selected_source_id_row "plex" "$arch" "$manifest" "plex-not-selected"
+assert_accessor_missing "wrong-server-source-id-row"
 
 capture_accessor "emby-target-sqlite-pre" selected_pre_sha256 "emby" "$arch" "$manifest" "$emby_server_id" "target_sqlite"
 assert_accessor_output "emby-target-sqlite-pre" "$emby_target_sha"

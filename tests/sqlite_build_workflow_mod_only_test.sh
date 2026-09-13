@@ -66,6 +66,7 @@ from pathlib import Path
 
 text = Path(".github/workflows/sqlite-build.yml").read_text()
 mod_bake_script = Path("tools/ci/mod-bake-smoke.sh").read_text()
+support_window_helper = Path("tools/ci/lib/support-window.sh")
 preflight = text.split("\n  preflight:", 1)[1].split("\n  build-cli:", 1)[0]
 build_cli = text.split("\n  build-cli:", 1)[1].split("\n  build-generic:", 1)[0]
 build_generic = text.split("\n  build-generic:", 1)[1].split("\n  build-plex:", 1)[0]
@@ -73,6 +74,36 @@ build_plex = text.split("\n  build-plex:", 1)[1].split("\n  mod-static-tests:", 
 release = text.split("\n  release:", 1)[1].split("\n  mod-build:", 1)[0]
 mod_build = text.split("\n  mod-build:", 1)[1].split("\n  mod-publish:", 1)[0]
 mod_publish = text.split("\n  mod-publish:", 1)[1]
+
+RAW_STATUS_PREDICATE = re.compile(
+    r'\$[0-9]+\s*==\s*"(?:supported|shadow_eligible)"'
+    r'|status\s*==\s*(?:supported|shadow_eligible)'
+)
+
+def reject_raw_status_predicates(named_text):
+    offenders = [name for name, value in named_text.items() if RAW_STATUS_PREDICATE.search(value)]
+    if offenders:
+        raise SystemExit("raw runtime-support status predicate outside support-window helper: " + ", ".join(sorted(offenders)))
+
+def active_shell_text(text):
+    return "\n".join(
+        line for line in text.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+
+ci_text = {".github/workflows/sqlite-build.yml": text}
+for path in sorted(Path("tools/ci").glob("*.sh")):
+    ci_text[str(path)] = path.read_text()
+for path in sorted(Path("tools/ci/lib").glob("*.sh")):
+    if path != support_window_helper:
+        ci_text[str(path)] = path.read_text()
+reject_raw_status_predicates(ci_text)
+try:
+    reject_raw_status_predicates({"planted": '$5 == "supported"'})
+except SystemExit:
+    pass
+else:
+    raise SystemExit("raw runtime-support status predicate self-test was accepted")
 
 if "needs: [build-cli, build-generic, build-plex, mod-static-tests]" not in release:
     raise SystemExit("release job does not gate on artifacts and mod-static-tests")
@@ -168,6 +199,80 @@ if "bash tests/ci_log_assertions_test.sh" not in static_tests:
     raise SystemExit("mod-static-tests missing ci log assertions test")
 if "bash tests/mod_bake_assertions_test.sh" not in static_tests:
     raise SystemExit("mod-static-tests missing mod bake assertions test")
+if "bash tests/support_window_test.sh" not in static_tests:
+    raise SystemExit("mod-static-tests missing support window test")
+if "bash tests/lsio_mod_shadow_phase_test.sh" not in static_tests:
+    raise SystemExit("mod-static-tests missing shadow phase test")
+
+for name, section, mod in [
+    ("build-generic", build_generic, "emby"),
+    ("build-plex", build_plex, "plex"),
+]:
+    if ". ./tools/ci/lib/support-window.sh" not in section:
+        raise SystemExit(f"{name} does not source support-window helper")
+    if f"support_window_rows {mod} pins/runtime-support.tsv" not in section:
+        raise SystemExit(f"{name} does not consume active {mod} rows")
+if ". ./tools/ci/lib/support-window.sh" not in release:
+    raise SystemExit("release does not source support-window helper")
+for mod in ["plex", "emby"]:
+    if f'support_window_rows "$row_mod" pins/runtime-support.tsv' not in release:
+        raise SystemExit("release does not enumerate both active mod windows")
+if ". ./tools/ci/lib/support-window.sh" not in mod_build:
+    raise SystemExit("support-image digest step does not source support-window helper")
+if 'support_window_rows "${{ matrix.mod }}" pins/runtime-support.tsv' not in mod_build:
+    raise SystemExit("support-image digest step does not consume active rows")
+if "lib/support-window.sh" not in mod_bake_script:
+    raise SystemExit("mod-bake script does not source support-window helper")
+for required in ["assert_shadow_untouched", "assert_shadow_override", "assert_shadow_candidate", "assert_smoke_coverage"]:
+    if required not in mod_bake_script:
+        raise SystemExit(f"mod-bake script missing {required}")
+if 'bash tools/ci/emby-first-init-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "${SQLITE_VERSION_DOTTED}" "$server_id" "$support_status"' not in build_generic:
+    raise SystemExit("Emby first-init smoke missing support status")
+if 'bash tools/ci/emby-killswitch-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "${SQLITE_VERSION_DOTTED}" "$server_id" "$support_status"' not in build_generic:
+    raise SystemExit("Emby kill-switch smoke missing support status")
+if 'bash tools/ci/plex-pms-first-init-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "$icu_source_version" "$support_status"' not in build_plex:
+    raise SystemExit("Plex first-init smoke missing support status")
+if 'bash tools/ci/plex-pms-killswitch-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "$support_status"' not in build_plex:
+    raise SystemExit("Plex kill-switch smoke missing support status")
+if 'bash tools/ci/plex-icu-smoke.sh' not in build_plex or 'support_window_rows plex' not in build_plex:
+    raise SystemExit("Plex ICU smoke is not inside the active-row producer")
+
+smoke_scripts = {
+    path: active_shell_text(Path(path).read_text())
+    for path in [
+        "tools/ci/emby-first-init-smoke.sh",
+        "tools/ci/emby-killswitch-smoke.sh",
+        "tools/ci/plex-pms-first-init-smoke.sh",
+        "tools/ci/plex-pms-killswitch-smoke.sh",
+    ]
+}
+
+def require_smoke_status_contract(name, script):
+    if 'supported|shadow_eligible)' not in script:
+        raise SystemExit(f"{name} does not close support status to supported/shadow_eligible")
+    if 'SQLITE3_DISABLE_SHADOW_MODE=0' not in script:
+        raise SystemExit(f"{name} missing shadow-eligible environment")
+
+for name, script in smoke_scripts.items():
+    require_smoke_status_contract(name, script)
+try:
+    require_smoke_status_contract(
+        "planted-comment-only",
+        active_shell_text(
+            "# supported|shadow_eligible)\n"
+            "# SQLITE3_DISABLE_SHADOW_MODE=0\n"
+        ),
+    )
+except SystemExit:
+    pass
+else:
+    raise SystemExit("comment-only smoke status contract was accepted")
+for name in ["tools/ci/emby-first-init-smoke.sh", "tools/ci/plex-pms-first-init-smoke.sh"]:
+    if "assert_library_shadow_marker" not in smoke_scripts[name]:
+        raise SystemExit(f"{name} missing shadow marker assertion")
+for name in ["tools/ci/emby-killswitch-smoke.sh", "tools/ci/plex-pms-killswitch-smoke.sh"]:
+    if 'SQLITE3_DISABLE_OBSERVABILITY=1' not in smoke_scripts[name]:
+        raise SystemExit(f"{name} missing observability kill switch")
 
 needs_match = re.search(r'(?ms)^\s+needs:\s*(\[[^\n]+\]|(?:\n(?:\s+- .+\n?)+))', mod_publish)
 if not needs_match:
@@ -188,8 +293,11 @@ if "runtime_support_window<<EOF_RUNTIME_SUPPORT" not in release:
     raise SystemExit("release job missing runtime support window output")
 if '${{ steps.release_compat.outputs.runtime_support_window }}' not in release:
     raise SystemExit("release body missing enumerated runtime support window")
-if '$5 == "supported"' not in release:
-    raise SystemExit("release support window must enumerate supported runtime rows only")
+if "support_window_rows" not in release or "status=%s" not in release:
+    raise SystemExit("release support window must enumerate active rows with status")
+for header_name in ['if ($i == "mod") mod_index = i', 'if ($i == "icu_source_version") icu_index = i']:
+    if header_name not in release:
+        raise SystemExit("release Plex ICU lookup is not header-name based")
 if "fetch-depth: 0" not in release:
     raise SystemExit("release checkout missing full history")
 if 'bash tools/ci/render-release-notes.sh "${GITHUB_REF_NAME}" "${RELEASE_NOTES_DELIMITER}"' not in release:

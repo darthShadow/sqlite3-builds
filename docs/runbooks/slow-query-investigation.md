@@ -38,7 +38,7 @@ path under investigation.
 | Target | Binary | Planner fidelity |
 |---|---|---|
 | Emby / generic | `~/bin/sqlite3` | Generic build with STAT4; faithful for Emby/generic plan choice. |
-| Plex staged maintenance shell | `/home/darthshadow/plex-sql/Plex SQLite` | Patched SQLite 3.53.3 with ICU and STAT4; requires the matching staged `libsqlite3.so` and PMS source-id guard. Faithful plan-choice tests also require `icu_root` and PMS tokenizers. |
+| Plex staged maintenance shell | `/home/darthshadow/plex-sql/Plex SQLite` | Patched SQLite 3.53.4 with ICU and STAT4; requires the matching staged `libsqlite3.so` and PMS source-id guard. Faithful plan-choice tests also require `icu_root` and PMS tokenizers. |
 | Plex deployed replacement | A STAT4+ICU build of the deployed Plex library, with `icu_root` and required PMS tokenizers registered | Required for faithful Plex plan-choice tests. |
 | Generic FTS mirror | `~/bin/sqlite3` against a copied `unicode61` mirror | Useful for generic FTS row-shape and rewrite experiments when Plex ICU is unavailable; not faithful for Plex ICU ranking, collation, or plan-choice claims. |
 
@@ -388,6 +388,20 @@ hand-roll a harness that omits any of them.
       use `db`, `sql_len`, and `corr` to join each emitted exemplar. If misses
       appear for the `?`-form shape but not for the
       inlined shape, the matcher pattern must be adjusted to match raw `zSql`.
+
+   **Shadow promotion procedure:**
+
+   1. Set shadow mode, STMT trace, Plex GUID-LIKE, Plex On-Deck, and Emby
+      dashboard controls to literal `0`. Leave observability and applied-SQL
+      text enabled.
+   2. Require one `rewrite_shadow_mode state=on` announcement. Collect
+      `rewrite_shadowed` and raw `SQLITE_TRACE_STMT` records. Require no
+      `rewrite_applied` record for the unvalidated server.
+   3. Compare raw forms against every enabled rewrite catalogue family. Turning
+      logging off empties the census and invalidates promotion evidence.
+   4. Promote only after the census and live RAW-prepare matcher checks pass.
+      Record the evidence in the commit that changes status. Leaving shadow
+      mode or demoting a server requires container recreation.
 
    Parameters that are present in the production raw form stay as parameters in
    identity, EQP, warm-up, and timed SQL and receive genuine CLI/API binds before

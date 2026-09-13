@@ -13,7 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-template="tests/fixtures/manifest-v3.template"
+template="tests/fixtures/manifest-v4.template"
 arch="linux-x86_64-v3"
 staged_root="$tmp_root/staged"
 mod_root="$staged_root/opt/sqlite3-lsio-mod"
@@ -169,7 +169,7 @@ append_emby_alt_server() {
   cat >> "$target_manifest" <<EOF_ALT
 detect|1|emby|emby-4.9.5|$arch|emby_deps|$emby_deps_alt_path|$emby_deps_alt_sha
 detect|1|emby|emby-4.9.5|$arch|emby_dll|$emby_dll_alt_path|$emby_dll_alt_sha
-artifact|1|emby|emby-4.9.5|$arch|generic|artifacts/$arch/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_artifact_sha
+artifact|2|emby|emby-4.9.5|$arch|generic|artifacts/$arch/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_artifact_sha|supported
 pre|2|emby|emby-4.9.5|$arch|target_sqlite|lscr.io/linuxserver/emby:version-4.9.5.0|-|/app/emby/lib/libsqlite3.so.3.49.2|$emby_target_sha
 EOF_ALT
 }
@@ -180,7 +180,7 @@ append_emby_cross_product_server() {
   cat >> "$target_manifest" <<EOF_CROSS
 detect|1|emby|emby-cross|$arch|emby_deps|$emby_deps_path|$emby_deps_alt_sha
 detect|1|emby|emby-cross|$arch|emby_dll|$emby_dll_path|$emby_dll_alt_sha
-artifact|1|emby|emby-cross|$arch|generic|artifacts/$arch/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_artifact_sha
+artifact|2|emby|emby-cross|$arch|generic|artifacts/$arch/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_artifact_sha|supported
 pre|2|emby|emby-cross|$arch|target_sqlite|lscr.io/linuxserver/emby:version-cross|-|/app/emby/lib/libsqlite3.so.3.49.2|$emby_target_sha
 EOF_CROSS
 }
@@ -277,6 +277,105 @@ emby_dll_alt_path="$live_root/emby-alt/EmbyServer.dll"
 reset_live_files
 set_emby_live_primary
 assert_selected "emby-exact-match" "emby" "$manifest" "emby-4.9.3"
+
+for shadow_value in __unset 1 '' false 0; do
+  if [ "$shadow_value" = __unset ]; then
+    unset SQLITE3_DISABLE_SHADOW_MODE
+  else
+    export SQLITE3_DISABLE_SHADOW_MODE="$shadow_value"
+  fi
+  assert_selected "emby-supported-shadow-${shadow_value:-empty}" "emby" "$manifest" "emby-4.9.3"
+done
+unset SQLITE3_DISABLE_SHADOW_MODE
+
+shadow_manifest="$tmp_root/shadow-eligible.manifest"
+awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { $10="shadow_eligible" } { print }' "$manifest" > "$shadow_manifest"
+for shadow_value in __unset 1 '' false; do
+  if [ "$shadow_value" = __unset ]; then
+    unset SQLITE3_DISABLE_SHADOW_MODE
+  else
+    export SQLITE3_DISABLE_SHADOW_MODE="$shadow_value"
+  fi
+  assert_no_selection_warn \
+    "emby-shadow-not-enabled-${shadow_value:-empty}" \
+    "emby" "$shadow_manifest" \
+    "event=shadow-not-enabled"
+done
+export SQLITE3_DISABLE_SHADOW_MODE=0
+assert_selected "emby-shadow-enabled" "emby" "$shadow_manifest" "emby-4.9.3"
+unset SQLITE3_DISABLE_SHADOW_MODE
+
+shadow_log="$tmp_root/shadow-decision.out"
+sqlite3_mod_apply_shadow_decision emby "$arch" "$shadow_manifest" emby-4.9.3 \
+  >"$shadow_log" 2>"$tmp_root/shadow-decision.err"
+assert_contains "event=shadow-active" "$shadow_log" "shadow decision"
+
+for shadow_value in __unset 1 '' false; do
+  sqlite3_mod_container_env_dir="$tmp_root/container-env-${shadow_value:-empty}"
+  mkdir -p "$sqlite3_mod_container_env_dir"
+  if [ "$shadow_value" = __unset ]; then
+    unset SQLITE3_DISABLE_SHADOW_MODE
+  else
+    export SQLITE3_DISABLE_SHADOW_MODE="$shadow_value"
+  fi
+  sqlite3_mod_apply_shadow_decision emby "$arch" "$manifest" emby-4.9.3 \
+    >"$tmp_root/supported-no-override-${shadow_value:-empty}.out" \
+    2>"$tmp_root/supported-no-override-${shadow_value:-empty}.err"
+  [ ! -e "$sqlite3_mod_container_env_dir/SQLITE3_DISABLE_SHADOW_MODE" ] ||
+    fail "supported nonzero shadow setting wrote an override: ${shadow_value}"
+  assert_eq "" "$(cat "$tmp_root/supported-no-override-${shadow_value:-empty}.err")" "supported nonzero shadow log"
+done
+
+sqlite3_mod_container_env_dir="$tmp_root/container-env"
+mkdir -p "$sqlite3_mod_container_env_dir"
+export SQLITE3_DISABLE_SHADOW_MODE=0
+sqlite3_mod_apply_shadow_decision emby "$arch" "$manifest" emby-4.9.3 \
+  >"$tmp_root/supported-decision.out" 2>"$tmp_root/supported-decision.err"
+printf '1\n' >"$tmp_root/expected-shadow-override"
+cmp -s "$tmp_root/expected-shadow-override" "$sqlite3_mod_container_env_dir/SQLITE3_DISABLE_SHADOW_MODE" ||
+  fail "supported shadow override was not exactly one byte plus newline"
+assert_contains "event=shadow-setting-overridden" "$tmp_root/supported-decision.out" "supported shadow override log"
+if find "$sqlite3_mod_container_env_dir" -name '.SQLITE3_DISABLE_SHADOW_MODE.*' -print -quit | grep -q .; then
+  fail "supported shadow override left a temporary file"
+fi
+
+sqlite3_mod_container_env_dir="$tmp_root/missing-container-env"
+sqlite3_mod_apply_shadow_decision emby "$arch" "$manifest" emby-4.9.3 \
+  >"$tmp_root/missing-env.out" 2>"$tmp_root/missing-env.err"
+assert_contains "event=shadow-override-failed reason=missing-container-environment" "$tmp_root/missing-env.out" "missing environment override"
+
+sqlite3_mod_container_env_dir="$tmp_root/mv-failure-container-env"
+mkdir -p "$sqlite3_mod_container_env_dir" "$tmp_root/mv-failure-bin"
+printf '0\n' >"$sqlite3_mod_container_env_dir/SQLITE3_DISABLE_SHADOW_MODE"
+cat >"$tmp_root/mv-failure-bin/mv" <<'EOF_MV'
+#!/usr/bin/env bash
+exit 1
+EOF_MV
+chmod +x "$tmp_root/mv-failure-bin/mv"
+PATH="$tmp_root/mv-failure-bin:$PATH" sqlite3_mod_apply_shadow_decision emby "$arch" "$manifest" emby-4.9.3 \
+  >"$tmp_root/mv-failure.out" 2>"$tmp_root/mv-failure.err"
+assert_contains "event=shadow-override-failed reason=write-failed" "$tmp_root/mv-failure.out" "atomic move failure"
+printf '0\n' >"$tmp_root/expected-retained-shadow-request"
+cmp -s "$tmp_root/expected-retained-shadow-request" "$sqlite3_mod_container_env_dir/SQLITE3_DISABLE_SHADOW_MODE" ||
+  fail "atomic move failure changed the operator shadow request"
+if find "$sqlite3_mod_container_env_dir" -name '.SQLITE3_DISABLE_SHADOW_MODE.*' -print -quit | grep -q .; then
+  fail "atomic move failure left a temporary file"
+fi
+unset SQLITE3_DISABLE_SHADOW_MODE sqlite3_mod_container_env_dir
+
+unsupported_manifest="$tmp_root/unsupported-status.manifest"
+awk 'BEGIN { FS=OFS="|" } !($1=="artifact" && $3=="emby") { print } END { print "unsupported|1|emby|emby-4.9.3|" arch "|generic|local-offline" }' arch="$arch" "$manifest" >"$unsupported_manifest"
+for shadow_value in __unset 0; do
+  if [ "$shadow_value" = __unset ]; then unset SQLITE3_DISABLE_SHADOW_MODE; else export SQLITE3_DISABLE_SHADOW_MODE="$shadow_value"; fi
+  assert_selected "emby-unsupported-${shadow_value}" "emby" "$unsupported_manifest" "emby-4.9.3"
+done
+unset SQLITE3_DISABLE_SHADOW_MODE
+
+unknown_status_manifest="$tmp_root/unknown-status.manifest"
+awk 'BEGIN { FS=OFS="|" } $1=="artifact" && $3=="emby" { $10="unknown" } { print }' "$manifest" >"$unknown_status_manifest"
+reset_live_files
+set_emby_live_primary
+assert_no_selection_warn "emby-unknown-status" "emby" "$unknown_status_manifest" "event=invalid-support-status"
 
 reset_live_files
 set_plex_live_pristine

@@ -42,13 +42,6 @@ cp -R "lsio-mods/${mod}/." "$output_dir/"
 mkdir -p "$output_dir/root-fs/opt/sqlite3-lsio-mod/lib"
 cp lsio-mods/shared/cont-init-fragments/*.sh "$output_dir/root-fs/opt/sqlite3-lsio-mod/lib/"
 cp "$baked_pins" "$output_dir/root-fs/opt/sqlite3-lsio-mod/baked-pins.txt"
-if [ "$mod" = "plex" ]; then
-  [ -f pins/library-compat-groups.tsv ] || { echo "FATAL: missing Plex compatibility groups" >&2; exit 1; }
-  [ -f pins/versions.env ] || { echo "FATAL: missing version pins" >&2; exit 1; }
-  mkdir -p "$output_dir/root-fs/opt/sqlite3-lsio-mod/pins"
-  cp pins/library-compat-groups.tsv "$output_dir/root-fs/opt/sqlite3-lsio-mod/pins/library-compat-groups.tsv"
-  cp pins/versions.env "$output_dir/root-fs/opt/sqlite3-lsio-mod/pins/versions.env"
-fi
 
 for artifact in "${artifacts[@]}"; do
   IFS=':' read -r arch compat_group source_path extra <<EOF_ART
@@ -66,13 +59,23 @@ while IFS= read -r line || [ -n "$line" ]; do
     ""|\#*) continue ;;
   esac
 
-  IFS='|' read -r kind version row_mod _server_id arch compat_group relpath _target_path expected_sha extra <<EOF_ROW
+  IFS='|' read -r -a artifact_fields <<EOF_ROW
 $line
 EOF_ROW
-  [ "$kind" = "artifact" ] || continue
-  [ "$row_mod" = "$mod" ] || continue
-  [ -z "${extra:-}" ] || { echo "FATAL: malformed artifact row in baked pins: $line" >&2; exit 1; }
-  [ "$version" = "1" ] || { echo "FATAL: unsupported artifact row version: $version" >&2; exit 1; }
+  [ "${artifact_fields[0]:-}" = "artifact" ] || continue
+  [ "${artifact_fields[2]:-}" = "$mod" ] || continue
+  [ "${#artifact_fields[@]}" -eq 10 ] || { echo "FATAL: malformed artifact row in baked pins: $line" >&2; exit 1; }
+  version="${artifact_fields[1]}"
+  arch="${artifact_fields[4]}"
+  compat_group="${artifact_fields[5]}"
+  relpath="${artifact_fields[6]}"
+  expected_sha="${artifact_fields[8]}"
+  support_status="${artifact_fields[9]}"
+  [ "$version" = "2" ] || { echo "FATAL: unsupported artifact row version: $version" >&2; exit 1; }
+  case "$support_status" in
+    supported|shadow_eligible) ;;
+    *) echo "FATAL: unsupported artifact row status: $support_status" >&2; exit 1 ;;
+  esac
   [ -n "$arch" ] && [ -n "$compat_group" ] && [ -n "$relpath" ] && [ -n "$expected_sha" ] || { echo "FATAL: malformed artifact row in baked pins: $line" >&2; exit 1; }
   IFS='/' read -r rel_root rel_arch rel_compat rel_file rel_extra <<EOF_RELPATH
 $relpath

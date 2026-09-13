@@ -11,18 +11,18 @@ Runtime support images live in `pins/runtime-support.tsv`. Library
 compatibility groups and Plex ICU source pins live in
 `pins/library-compat-groups.tsv`.
 
-For extension procedures, use `docs/extending.md`. For the schema v3 manifest
+For extension procedures, use `docs/extending.md`. For the schema v4 manifest
 field contract and fail-closed validator rules, use
 `docs/baked-pins-schema.md`.
 
 | Input | Current value |
 |---|---|
-| SQLite version | `3530300` |
+| SQLite version | `3530400` |
 | SQLite release year | `2026` |
-| Amalgamation URL | `https://www.sqlite.org/2026/sqlite-amalgamation-3530300.zip` |
-| Amalgamation SHA3-256 | `d45c688a8cb23f68611a894a756a12d7eb6ab6e9e2468ca70adbeab3808b5ab9` |
-| Full source URL | `https://www.sqlite.org/2026/sqlite-src-3530300.zip` |
-| Full source SHA3-256 | `2daecfa16e3b19e058dc2e2cb717b80ade361e0315aa5376c3619f66aa81e181` |
+| Amalgamation URL | `https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip` |
+| Amalgamation SHA3-256 | `628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e` |
+| Full source URL | `https://www.sqlite.org/2026/sqlite-src-3530400.zip` |
+| Full source SHA3-256 | `b834d474b9b393d85a9e3ee4cc11f1329e007e9376a424ee740796f5c4bda3a8` |
 | SQLite source id | See `SQLITE_SOURCE_ID` in `pins/versions.env`. |
 
 The current Plex library compatibility group pins ICU 69.1:
@@ -57,13 +57,13 @@ They are not per-run generic library build-stage inputs. The generic library
 build consumes `BASE_IMAGE`, resolved to a GHCR digest by CI or to a local tag by
 the wrapper fallback.
 
-The library build also pins mimalloc v3.3.2:
+The library build also pins mimalloc v3.5.1:
 
 | Input | Current value |
 |---|---|
-| Mimalloc version | `3.3.2` |
-| Mimalloc URL | `https://github.com/microsoft/mimalloc/archive/refs/tags/v3.3.2.tar.gz` |
-| Mimalloc SHA-512 | `226bbd51eca36d7737ce5e2edba7e0a3beeca448462a861bcbfb6726a0994bc077b4c684d7ff8b0805d71bf770e00df14f10ed598256ee54a154d8cc08e6a5c1` |
+| Mimalloc version | `3.5.1` |
+| Mimalloc URL | `https://github.com/microsoft/mimalloc/archive/refs/tags/v3.5.1.tar.gz` |
+| Mimalloc SHA-512 | `3344d4e8854136ce575105117139e2ef7f4da938392784865a933af35ddc4738167076910eb3acf1fce35b213ff0912ae986cfe40f0ba72880af6f22be00e5fe` |
 | Mimalloc install prefix | `/opt/mimalloc` |
 
 The same SQLite pins must stay aligned across:
@@ -249,12 +249,29 @@ the current run. The per-run generic branch performs no `apt` work, no PPA
 registration, and no CMake installation. Those steps belong to the generic
 build-base image.
 
-The same Dockerfile builds mimalloc v3.3.2 in a dedicated layer, installs it
+The same Dockerfile builds mimalloc v3.5.1 in a dedicated layer, installs it
 under `/opt/mimalloc`, writes `/opt/mimalloc/SHA512`, and exports
-`MIMALLOC_OBJ` plus `MIMALLOC_LIB` into `Build.sh`. The Plex branch adds
-`-DMI_LIBC_MUSL=ON`; the generic branch does not. The ICU and mimalloc
-dependency layers precede every project `COPY`, so source and test edits do not
-invalidate those dependency layers.
+`MIMALLOC_OBJ` plus `MIMALLOC_LIB` into `Build.sh`. Both variants pass
+`-DMI_ALLOW_THP=ON`, which compiles `MI_DEFAULT_ALLOW_THP=1` and matches the
+v3.3.2 default so the version bump changes no THP behavior. The one remaining
+default change from v3.3.2 is `arena_purge_mult` from `1` to `4`, which raises
+the effective arena purge delay from 1 s to 4 s. This change is accepted. The
+option table carries a literal, so no compile-time override exists.
+
+`MIMALLOC_ALLOW_THP` can override the build default at runtime. Value `0`
+disables THP for the entire process through
+`prctl(PR_SET_THP_DISABLE, 1, ...)`, including memory outside mimalloc. The
+setting is inherited across `fork(2)`, preserved across `execve(2)`, and
+overrides an explicit `madvise(MADV_HUGEPAGE)`. Pages already faulted in are
+retained. Value `1` allows THP and allows purging to split huge pages; this is
+the build default. Value `2` also makes purging avoid splitting huge pages,
+which raises `_mi_os_minimal_purge_size()` to 2048 KiB. Upstream reports that
+value `2` may increase RSS while improving performance; this repository has
+not measured that tradeoff.
+
+The Plex branch also adds `-DMI_LIBC_MUSL=ON`; the generic branch does not. The
+ICU and mimalloc dependency layers precede every project `COPY`, so source and
+test edits do not invalidate those dependency layers.
 
 For the generic variant, it builds the shared library, requires at least one
 `@GLIBC_`-versioned undefined symbol, rejects any observed `@GLIBC_` reference

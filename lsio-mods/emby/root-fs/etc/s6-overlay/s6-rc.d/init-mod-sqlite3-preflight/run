@@ -25,10 +25,11 @@ fi
 artifact_row="$(selected_artifact_row "emby" "$selected_arch" "$baked_pins" "$server_id")" || log_fatal "mod=emby phase=${phase_name} event=missing-artifact-row arch=${selected_arch} server_id=${server_id}"
 IFS='|' read -r compat_group artifact_relpath target_path artifact_sha256 <<< "$artifact_row"
 : "$artifact_relpath" "$artifact_sha256"
+support_status="$(selected_artifact_status "emby" "$selected_arch" "$baked_pins" "$server_id")" || log_fatal "mod=emby phase=${phase_name} event=invalid-artifact-row arch=${selected_arch} server_id=${server_id}"
 [ -n "$compat_group" ] || log_fatal "mod=emby phase=${phase_name} event=invalid-artifact-row arch=${selected_arch} server_id=${server_id}"
 [ -n "$target_path" ] || log_fatal "mod=emby phase=${phase_name} event=invalid-artifact-row arch=${selected_arch} server_id=${server_id}"
 if [ ! -f "$target_path" ]; then
   log_warn "mod=emby phase=${phase_name} event=missing-target arch=${selected_arch} server_id=${server_id} compat_group=${compat_group} target_path=${target_path}"
   exit 0
 fi
-log_info "mod=emby phase=${phase_name} event=selected arch=${selected_arch} server_id=${server_id} compat_group=${compat_group} target_path=${target_path}"
+log_info "mod=emby phase=${phase_name} event=selected arch=${selected_arch} server_id=${server_id} compat_group=${compat_group} target_path=${target_path} support_status=${support_status}"

@@ -146,6 +146,12 @@ adapter bodies. Its planted-`setenv` negative demonstration must fail before the
 clean-tree check can pass. CI runs the guard in `preflight`, and
 `tests/check_pin_alignment.sh` pins that workflow invocation.
 
+Contract-parity cases require candidate SQL to differ from source SQL by
+default. Setting `shadow_expects_original_sql` requires exact source-SQL
+identity instead, while retaining expected-SQL, tail, statement-step, row,
+and minimum-row assertions. The Plex and Emby shadow phases use this arm to
+compare original result rows between separate vendor and candidate databases.
+
 ### `plex_fts_rewrite_smoke`
 
 `tests/plex_fts_rewrite_smoke.c` supplies the Plex-linked suite and native run,
@@ -300,6 +306,28 @@ It proves:
 - After `sqlite3_shutdown()`, a later public open path re-registers the lazy
   auto-extension and receives the active PRAGMA profile again.
 
+### Active Support-Window Lanes
+
+`tools/ci/lib/support-window.sh` is the sole CI selector for active runtime
+rows. It validates the eight-column curation file and returns both `supported`
+and `shadow_eligible` rows with their status. Release output and support-image
+digest recording consume the same helper output.
+
+Direct Plex and Emby first-init lanes run for every active row. Supported rows
+require no shadow announcement. Shadow-eligible rows set literal shadow `0`
+and require one announcement. Their paired kill-switch lanes also set
+`SQLITE3_DISABLE_OBSERVABILITY=1` and require no observability output. Plex ICU
+smoke runs for every active Plex row.
+
+Mod bake smoke records an expected and observed `(server_id, configuration)`
+ledger and requires exact set equality. Supported rows run initial install and
+two restart checks. One amd64-only group-owner lane also proves that an operator shadow
+value of `0` becomes `1` before services. Shadow-eligible rows run a no-opt-in
+untouched check, shadow install, and two shadow restarts. Each shadow process
+runs a real rewrite candidate, requires `rewrite_shadowed` plus original STMT
+SQL, and rejects `rewrite_applied`. A same-database shadow-off control must
+expose rewritten SQL before the shadow result counts toward coverage.
+
 ### `icu_smoke`
 
 `tests/icu_smoke.c` exists for the Plex variant.
@@ -343,7 +371,7 @@ It proves the extracted Plex `libsqlite3.so` can replace PMS's runtime library
 at `/usr/lib/plexmediaserver/lib/libsqlite3.so` and survive PMS first
 initialization against a fresh `/config`.
 
-The smoke runs for each supported Plex server row. It starts PMS with the
+The smoke runs for each active Plex server row. It starts PMS with the
 extracted Plex library bind-mounted read-only over the deployed library path and
 waits for readiness by probing TCP port 32400 for up to 90 seconds.
 
@@ -368,13 +396,20 @@ A duplicate disabled-mode smoke starts PMS with
 The CI Emby first-init smoke runs after generic library artifact extraction.
 
 It proves the extracted generic `libsqlite3.so` can replace Emby's bundled
-runtime library at `/app/emby/lib/libsqlite3.so.3.49.2` and survive Emby first
-initialization against a fresh `/config`.
+runtime library at the per-server-id `target_sqlite` path derived from
+`pins/runtime-baselines.tsv` and survive Emby first initialization against a
+fresh `/config`.
 
-The smoke runs for each supported Emby server row. It starts Emby with the
+The smoke runs for each active Emby server row. It starts Emby with the
 extracted generic library bind-mounted read-only over the deployed library path
 and waits for readiness by polling startup logs for the prefix-agnostic
 `Sqlite version:` message for up to 90 seconds.
+
+Before startup, the smoke fails if the pinned target path does not exist in the
+selected image. After readiness, it verifies that the mounted target has the
+same SHA-256 as the extracted artifact and that an `EmbyServer` process maps
+that target. These checks prevent Docker from creating an unused bind-mount
+destination while Emby continues with another bundled library.
 
 After readiness, the smoke verifies the logged SQLite version equals the
 workflow `SQLITE_VERSION_DOTTED`. It also prints Emby's logged SQLite compiler

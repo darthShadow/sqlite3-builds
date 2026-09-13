@@ -135,10 +135,10 @@ EOF_BASELINE
   baseline_sha="$(sha_file "$case_root/sqlite-bundled-source")"
 
   cat > "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_PINS
-meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
+meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
 detect|1|emby|emby-fixture|linux-arm64|emby_deps|${emby_deps_path}|${emby_deps_sha}
 detect|1|emby|emby-fixture|linux-arm64|emby_dll|${emby_dll_path}|${emby_dll_sha}
-artifact|1|emby|emby-fixture|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|${target_path}|${artifact_sha}
+artifact|2|emby|emby-fixture|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|${target_path}|${artifact_sha}|supported
 pre|2|emby|emby-fixture|linux-arm64|target_sqlite|lscr.io/linuxserver/emby:fixture|-|${target_path}|${baseline_sha}
 EOF_PINS
 

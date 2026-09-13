@@ -358,19 +358,16 @@ jobs:
               }
             ' pins/library-compat-groups.tsv
           }
-          awk -F '\t' '
-            $0 ~ /^[[:space:]]*($|#)/ { next }
-            $1 == "mod" { next }
-            $1 == "emby" && $5 == "supported" { print $2 "\t" $3 "\t" $4 }
-          ' pins/runtime-support.tsv |
-          while IFS=$'\t' read -r server_id image_ref compat_group; do
+          . ./tools/ci/lib/support-window.sh
+          support_window_rows emby pins/runtime-support.tsv |
+          while IFS=$'\t' read -r server_id image_ref compat_group support_status; do
             [ -n "$server_id" ] || continue
             artifact_stem="$(compat_group_field_for_group "$compat_group" artifact_stem)"
             library_dir="library-${artifact_stem}"
             [ -d "$library_dir" ] || { echo "FATAL: missing library artifact dir for compat_group=$compat_group: $library_dir" >&2; exit 1; }
             retry docker pull "$image_ref"
-            bash tools/ci/emby-first-init-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "${SQLITE_VERSION_DOTTED}"
-            bash tools/ci/emby-killswitch-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "${SQLITE_VERSION_DOTTED}"
+            bash tools/ci/emby-first-init-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "${SQLITE_VERSION_DOTTED}" "$server_id" "$support_status"
+            bash tools/ci/emby-killswitch-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "${SQLITE_VERSION_DOTTED}" "$server_id" "$support_status"
           done
       - name: Slow-query smokes
         run: bash tools/ci/slow-query-smoke.sh "${docker_library_image}" "${{ matrix.arch_suffix }}"
@@ -533,12 +530,9 @@ jobs:
               }
             ' pins/library-compat-groups.tsv
           }
-          awk -F '\t' '
-            $0 ~ /^[[:space:]]*($|#)/ { next }
-            $1 == "mod" { next }
-            $1 == "plex" && $5 == "supported" { print $2 "\t" $3 "\t" $4 }
-          ' pins/runtime-support.tsv |
-          while IFS=$'\t' read -r server_id image_ref compat_group; do
+          . ./tools/ci/lib/support-window.sh
+          support_window_rows plex pins/runtime-support.tsv |
+          while IFS=$'\t' read -r server_id image_ref compat_group support_status; do
             [ -n "$server_id" ] || continue
             artifact_stem="$(compat_group_field_for_group "$compat_group" artifact_stem)"
             icu_source_version="$(compat_group_field_for_group "$compat_group" icu_source_version)"
@@ -546,8 +540,8 @@ jobs:
             [ -d "$library_dir" ] || { echo "FATAL: missing library artifact dir for compat_group=$compat_group: $library_dir" >&2; exit 1; }
             retry docker pull "$image_ref"
             bash tools/ci/plex-icu-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "$icu_source_version" "$library_dir"
-            bash tools/ci/plex-pms-first-init-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "$icu_source_version"
-            bash tools/ci/plex-pms-killswitch-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir"
+            bash tools/ci/plex-pms-first-init-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "$icu_source_version" "$support_status"
+            bash tools/ci/plex-pms-killswitch-smoke.sh "$image_ref" "${{ matrix.arch_suffix }}" "${{ github.run_id }}-${server_id}" "$library_dir" "$support_status"
           done
 
   mod-static-tests:
@@ -571,6 +565,8 @@ jobs:
           bash tests/render_lsio_mod_baked_pins_test.sh
           bash tests/ci_log_assertions_test.sh
           bash tests/mod_bake_assertions_test.sh
+          bash tests/support_window_test.sh
+          bash tests/lsio_mod_shadow_phase_test.sh
           bash tests/skopeo_mod_image_oci_static_test.sh
           bash tests/sqlite_build_workflow_mod_only_test.sh
           bash tests/render_release_notes_test.sh
@@ -627,18 +623,25 @@ jobs:
         run: |
           set -euo pipefail
           plex_icu_source_version="$(awk -F '\t' '
-            $0 ~ /^[[:space:]]*($|#)/ { next }
-            $1 == "compat_group" { next }
-            $2 == "plex" {
-              if (value != "") {
-                print "FATAL: duplicate Plex compatibility row" > "/dev/stderr"
+            NR == 1 {
+              for (i = 1; i <= NF; i++) {
+                if ($i == "mod") mod_index = i
+                if ($i == "icu_source_version") icu_index = i
+              }
+              if (!mod_index || !icu_index) {
+                print "FATAL: compatibility header lacks mod or icu_source_version" > "/dev/stderr"
                 exit 2
               }
-              value = $6
+              next
+            }
+            $0 ~ /^[[:space:]]*($|#)/ { next }
+            $mod_index == "plex" {
+              count++
+              value = $icu_index
             }
             END {
-              if (value == "" || value == "-") {
-                print "FATAL: missing Plex ICU source version" > "/dev/stderr"
+              if (count != 1 || value == "" || value == "-") {
+                printf "FATAL: expected one Plex ICU source version, count=%d value=%s\n", count, value > "/dev/stderr"
                 exit 1
               }
               print value
@@ -647,20 +650,14 @@ jobs:
           {
             printf 'plex_icu_source_version=%s\n' "$plex_icu_source_version"
             printf 'runtime_support_window<<EOF_RUNTIME_SUPPORT\n'
-            awk -F '\t' '
-              $0 ~ /^[[:space:]]*($|#)/ { next }
-              $1 == "mod" { next }
-              $5 == "supported" {
-                printf "- mod=%s server_id=%s image_ref=%s compat_group=%s status=%s\n", $1, $2, $3, $4, $5
-                found = 1
-              }
-              END {
-                if (!found) {
-                  print "FATAL: no supported runtime-support rows" > "/dev/stderr"
-                  exit 1
-                }
-              }
-            ' pins/runtime-support.tsv
+            . ./tools/ci/lib/support-window.sh
+            for row_mod in plex emby; do
+              support_window_rows "$row_mod" pins/runtime-support.tsv |
+              while IFS=$'\t' read -r server_id image_ref compat_group support_status; do
+                printf -- '- mod=%s server_id=%s image_ref=%s compat_group=%s status=%s\n' \
+                  "$row_mod" "$server_id" "$image_ref" "$compat_group" "$support_status"
+              done
+            done
             printf 'EOF_RUNTIME_SUPPORT\n'
           } >> "$GITHUB_OUTPUT"
       - name: Download sqlite artifacts
@@ -795,17 +792,15 @@ jobs:
         run: |
           set -euo pipefail
           . ./tools/ci/retry.sh
+          . ./tools/ci/lib/support-window.sh
           output_dir="support-image-digests-${{ matrix.mod }}-${{ matrix.arch_suffix }}"
           mkdir -p "$output_dir"
           output_file="${output_dir}/image-digests.tsv"
           printf 'mod\tserver_id\tarch_suffix\timage_ref\timage_digest\n' > "$output_file"
-          awk -F '\t' -v want_mod="${{ matrix.mod }}" '
-            $0 ~ /^[[:space:]]*($|#)/ { next }
-            $1 == "mod" { next }
-            $1 == want_mod && $5 == "supported" { print $1 "\t" $2 "\t" $3 }
-          ' pins/runtime-support.tsv |
-          while IFS=$'\t' read -r row_mod server_id image_ref; do
-            [ -n "$row_mod" ] || continue
+          support_window_rows "${{ matrix.mod }}" pins/runtime-support.tsv |
+          while IFS=$'\t' read -r server_id image_ref _compat_group _support_status; do
+            row_mod="${{ matrix.mod }}"
+            [ -n "$server_id" ] || continue
             retry docker pull "$image_ref"
             image_digest="$(docker image inspect --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{end}}' "$image_ref")"
             if [ -z "$image_digest" ]; then

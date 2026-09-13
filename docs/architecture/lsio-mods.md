@@ -30,15 +30,13 @@ Plex also installs:
 
 ```text
 /opt/sqlite3-lsio-mod/lib/plex-patch.sh
-/opt/sqlite3-lsio-mod/pins/library-compat-groups.tsv
-/opt/sqlite3-lsio-mod/pins/versions.env
 ```
 
-`baked-pins.txt` is the only runtime SHA source. It uses schema v3 rows:
-`meta`, `detect`, `artifact`, `pre`, `pool-site`, and `unsupported`. The
+`baked-pins.txt` is the only runtime SHA and source-id authority. It uses schema v4 rows:
+`meta`, `detect`, `artifact`, `pre`, `pool-site`, `source-id`, and `unsupported`. The
 manifest carries detector sets for per-version detector selection, group-aware
-artifact paths, target runtime baselines, Plex ICU runtime baselines, and Plex
-pool-site byte contexts.
+artifact paths and status, target runtime baselines, Plex ICU runtime baselines,
+Plex pool-site byte contexts, and version-owned OLD/NEW source ids.
 Plex PMS detector identity includes exact pool-original + OLD, pool-patched +
 OLD, and pool-patched + NEW source-id states. The final state is
 `plex_pms:source-id-patched`; it remains version- and architecture-bound by its
@@ -47,13 +45,11 @@ PMS from the pulled full Plex image, the renderer first verifies it against the
 curated `plex_pms:pristine` whole-file SHA, then produces the final bytes through
 the shared `plex_patch_populate_pms_tmp` runtime path and hashes them. The final
 role is not a `pins/runtime-baselines.tsv` curation row.
-The staged compatibility-group table is copied unchanged and supplies the OLD
-Plex `sqlite_source_id_guard`; staged `versions.env` supplies the URL-encoded
-NEW `SQLITE_SOURCE_ID`. Neither file adds a baked-pins row or runtime SHA
-source.
+No source pin table or version-pin file is staged. The selected `source-id|1`
+row supplies the exact OLD and NEW values for Plex patching.
 
 Row-kind schema and all-arch manifest coverage are pinned in
-`docs/invariants/sqlite3-builds.md` §2 and §8. Detailed schema v3 field rules,
+`docs/invariants/sqlite3-builds.md` §2 and §8. Detailed schema v4 field rules,
 runtime keying, and validator reject conditions live in
 `docs/baked-pins-schema.md`. The architecture-local point is that this manifest
 is the runtime map consumed by the staged LSIO files listed above.
@@ -62,6 +58,16 @@ Preflight validates the manifest, resolves the runtime architecture, runs
 per-version detector selection, and verifies the selected `artifact` row names a
 present target path. Later phases reuse the same selected server id and
 artifact row; they do not select by runtime `libsqlite3.so` SHA.
+
+The artifact status controls activation after detector selection.
+`shadow_eligible` installs only when `SQLITE3_DISABLE_SHADOW_MODE` is literal
+`0`; every other value emits `shadow-not-enabled` and leaves the runtime
+untouched. `supported` installs for every operator value. Before an already-
+current return or installation, a supported tuple atomically writes `1` to the
+s6 container environment when the operator supplied literal `0`. Override
+failure continues only in the safe direction: rewrites remain off. Detector,
+target, artifact, ICU, pool-site, source-id, and SHA verification remain
+mandatory in both active statuses.
 
 The phase oneshots are registered with empty
 `/etc/s6-overlay/s6-rc.d/user/contents.d/init-mod-sqlite3-*` markers and are
@@ -107,13 +113,10 @@ not replace, rename, move, delete, or overwrite those files.
 Phase 04 Plex patch runs only in the Plex mod. On amd64 and arm64, the phase
 first verifies that the SQLite target is already current, then calls the staged
 `plex-patch.sh` fragment with all paths, expected SHAs, patch sites, and source
-ids as arguments. The phase reads OLD from the Plex row and
-`sqlite_source_id_guard` column of the staged unchanged compatibility-group
-table. It reads NEW from the staged canonical `SQLITE_SOURCE_ID` pin and
-decodes `%20` to spaces. The OLD lookup requires exactly one Plex row and an
-84-byte guard, and NEW requires the exact encoded source-id shape; failure
-warn-skips the phase. The fragment reads no environment variables and carries
-no SHA constants.
+ids as arguments. The phase reads OLD and NEW from the selected version-owned
+`source-id|1` row. The accessor requires one Plex tuple and two distinct
+84-byte ids; failure warn-skips the phase. The fragment reads no environment
+variables and carries no SHA constants.
 
 Pool-patch site tuples are
 `label|offset|write_seek|original_hex|patched_hex`. Each tuple binds the site

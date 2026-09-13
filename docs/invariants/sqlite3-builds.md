@@ -29,12 +29,33 @@ milestone lands.
   the `ICU_SOURCE_*` defaults come from the compatibility-groups TSV, and
   asserts SORTERREF/PMASZ compile defaults match their constructor-102 runtime
   config values.
-- Mimalloc v3.3.2 Wire-2 link-time interposition applies to both library
+- Mimalloc v3.5.1 Wire-2 link-time interposition applies to both library
   variants only; CLI stays on the platform allocator. Keep the full
   VERSION + URL + SHA512 pin tuple aligned across `build/Build.sh`,
   `build/build_static_sqlite.sh`, `docker-library/Dockerfile`, and
-  `.github/workflows/sqlite-build.yml`; Plex adds `-DMI_LIBC_MUSL=ON` to
-  the mimalloc CMake invocation.
+  `.github/workflows/sqlite-build.yml`. Both variants pass
+  `-DMI_ALLOW_THP=ON`, which compiles `MI_DEFAULT_ALLOW_THP=1` and matches the
+  v3.3.2 default so the version bump changes no THP behavior. Plex also adds
+  `-DMI_LIBC_MUSL=ON` to the mimalloc CMake invocation.
+- Mimalloc v3.5.1 includes upstream commit `566fbc1f` (2026-06-18), carried in
+  v3.4.1, which fixes `microsoft/mimalloc#1309`: v3 arena growth wedged at the
+  16 GiB reserve cap (`info_slices 521 >= 512`), after which later allocations
+  fell back to per-allocation OS `mmap` and exhausted `vm.max_map_count`.
+  `microsoft/mimalloc#1326` instead fixes a 32-bit overflow for pages at least
+  4 GiB after their metadata, a regression introduced by `f5e879f7` on
+  2026-06-21, after the v3.3.2 release on 2026-04-29.
+- The one remaining mimalloc default change from v3.3.2 is
+  `mi_option_arena_purge_mult` from `1` to `4`, while
+  `mi_option_purge_delay` remains `1000` ms. The accepted effective arena purge
+  delay is 4 s instead of 1 s. The option table carries a literal, so no
+  compile-time override exists.
+- Mimalloc v3.5.1 declares the CMake cache variable `MI_ALLOW_THP=DEFAULT`,
+  which resolves to `FULL` on non-Android Linux and defines
+  `MI_DEFAULT_ALLOW_THP=2` when the caller does not override it. This build
+  passes `-DMI_ALLOW_THP=ON` for both library variants, which compiles
+  `MI_DEFAULT_ALLOW_THP=1`. `mi_option_minimal_purge_size` remains `0`; with
+  `MIMALLOC_ALLOW_THP=2`, that value resolves to 2048 KiB instead of the OS
+  page size.
 - CLI variant excluded from observability; both library variants (Plex +
   generic) carry it.
 - `SQLITE_THREADSAFE=2` (Multi-thread) is a `build/Build.sh` compile flag.
@@ -104,28 +125,43 @@ milestone lands.
 - Plex ICU runtime files MUST NOT be replaced, renamed, moved, deleted, or
   overwritten. Mod code may only read and verify `libicu*plex.so.69`.
 - baked-pins.txt is the only runtime SHA source consumed by LSIO mod scripts.
+  It is also the only runtime source-id authority.
+- No source pin directory is staged into an LSIO mod image.
 - `baked-pins.txt` includes metadata, detector, artifact, runtime baseline,
-  Plex pool-site, and unsupported/offline rows.
+  Plex pool-site, source-id, and unsupported/offline rows.
 - `baked-pins.txt` row kinds:
-  - `meta|3|release_tag|<tag>|generated_at|<iso8601-utc>` is the single
+  - `meta|4|release_tag|<tag>|generated_at|<iso8601-utc>` is the single
     metadata row.
   - `detect|1|<mod>|<server_id>|<arch>|<path_role>|<file_path>|<sha256>`
     gives server-owned detector files for per-version selection.
-  - `artifact|1|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>`
+  - `artifact|2|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>|<support_status>`
     gives each baked `libsqlite3.so` candidate, its group-aware artifact path,
-    and its runtime replacement path.
+    runtime replacement path, and active status.
   - `pre|2|<mod>|<server_id>|<arch>|<path_role>|<image_ref>|<image_digest>|<file_path>|<sha256>`
     gives bundled runtime baselines, including Plex ICU siblings.
   - `pool-site|1|plex|<server_id>|<arch>|<binary_path>|<label>|<offset>|<write_seek>|<original_hex>|<patched_hex>`
     gives Plex pool-patch byte contexts.
+  - `source-id|1|plex|<server_id>|<arch>|<old_source_id>|<new_source_id>`
+    gives the selected Plex version's exact 84-byte source-id transition.
   - `unsupported|1|<mod>|<server_id>|<arch>|<compat_group>|<reason>` keeps
     all-arch manifests complete when a local/offline render lacks an artifact.
 - `artifact_relpath` is exactly
   `artifacts/<arch>/<compat_group>/libsqlite3.so`; published amd64 mod images
   carry both `linux-x86_64-v2` and `linux-x86_64-v3`, while arm64 mod images
   carry `linux-arm64`.
-- Runtime mod scripts read no custom env vars. `MOD_INFO` is log-only and
-  `uname -m` is the architecture input.
+- Runtime mod scripts read one mod-specific control:
+  `SQLITE3_DISABLE_SHADOW_MODE`. `MOD_INFO` is log-only and `uname -m` is the
+  architecture input.
+- Literal `0` enables shadow mode. Set `SQLITE3_DISABLE_SHADOW_MODE=0` for a
+  `shadow_eligible` tuple; all other values leave the target and backups
+  untouched.
+- A `supported` tuple treats literal `0` as an operator mistake and atomically
+  writes `1` to `/run/s6/container_environment` before the current-target or
+  install path. Override failure leaves rewrites off and never writes `1` after
+  a failed publication.
+- Shadow mode bypasses no detector, target, artifact, ICU, pool-site, review,
+  source-id, or SHA gate. Runtime SHA mismatch has no bypass environment
+  variable.
 - Phase scripts run as native s6-rc oneshots under
   `/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-*/run` and use
   `#!/usr/bin/with-contenv bash`.
@@ -154,9 +190,8 @@ milestone lands.
   bundled baseline; every other state exits nonzero before service startup.
 - Plex patch is args-only: callers pass every path, SHA, pool-site tuple, and
   source-id value. The staged `plex-patch.sh` fragment reads no environment
-  variables and carries no SHA constants. The phase reads the OLD 84-byte Plex
-  source id from the staged unchanged `pins/library-compat-groups.tsv` and
-  carries the NEW 84-byte source id required by the replacement library.
+  variables and carries no SHA constants. The phase reads both 84-byte source
+  ids from the selected `source-id|1` row.
 - Pool-patch site tuples are
   `label|offset|write_seek|original_hex|patched_hex`. The writer derives one
   byte from `patched_hex` at `write_seek - offset`, applies it to a same-fs
@@ -462,9 +497,22 @@ milestone lands.
   aligned at 32 GiB.
 - Mimalloc replaces the default glibc/musl allocator for all
   SQLite-internal allocations in both library variants; the CLI continues
-  using the platform allocator. `MIMALLOC_ALLOW_THP=1` is the v3.3.2
-  default and fits the deploy environment's THP=always + defer+madvise
-  posture.
+  using the platform allocator. Both variants compile
+  `MI_DEFAULT_ALLOW_THP=1`. The `MIMALLOC_ALLOW_THP` runtime override has three
+  values. Value `0` disables THP for the entire process through
+  `prctl(PR_SET_THP_DISABLE, 1, ...)`, including memory outside mimalloc. The
+  setting is inherited across `fork(2)`, preserved across `execve(2)`, and
+  overrides an explicit `madvise(MADV_HUGEPAGE)`. Pages already faulted in are
+  retained. Value `1` allows THP and allows purging to split huge pages; this is
+  the build default. Value `2` also makes purging avoid splitting huge pages,
+  which raises `_mi_os_minimal_purge_size()` to 2048 KiB. Upstream reports that
+  value `2` may increase RSS while improving performance; this repository has
+  not measured that tradeoff. Mimalloc reads the option once, lazily, on first
+  allocation. Setting it with `docker run -e` works; changing it inside a
+  running container does not. Set it on the Plex or Emby container, not the
+  host. A host with THP disabled gains nothing from values `1` or `2`. No
+  repository script, C source, or workflow gate sets or enforces a
+  `MIMALLOC_ALLOW_THP` runtime override.
 
 ## 5. Workflow
 
@@ -538,7 +586,7 @@ milestone lands.
 - LSIO mod tags mirror repository CalVer release tags one-to-one.
 - No LSIO mod publishes `latest`.
 - `baked-pins.txt` metadata row shape is
-  `meta|3|release_tag|<tag>|generated_at|<iso8601-utc>`.
+  `meta|4|release_tag|<tag>|generated_at|<iso8601-utc>`.
 - `baked-pins.txt` contains no managed-window fields and no `post` rows.
 - Plex runtime ICU `pre` rows live in `baked-pins.txt`.
 - `tests/check_pin_alignment.sh` enforces mimalloc VERSION + URL + SHA512

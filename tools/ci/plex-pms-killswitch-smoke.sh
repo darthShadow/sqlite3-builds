@@ -9,6 +9,16 @@ plex_img=$1
 arch_suffix=$2
 run_id=$3
 artifact_dir=$4
+support_status=${5:-supported}
+
+case "$support_status" in
+  supported|shadow_eligible) ;;
+  *) echo "FATAL: unsupported runtime-support status: $support_status" >&2; exit 1 ;;
+esac
+shadow_env=()
+if [ "$support_status" = "shadow_eligible" ]; then
+  shadow_env=(-e SQLITE3_DISABLE_SHADOW_MODE=0)
+fi
 
 ARTIFACT_DIR_ABS="$(realpath "$artifact_dir")"
 if [ ! -f "$ARTIFACT_DIR_ABS/libsqlite3.so" ]; then
@@ -28,6 +38,7 @@ docker run --detach \
   -e PUID=1000 \
   -e PGID=1000 \
   -e VERSION=docker \
+  "${shadow_env[@]}" \
   -e SQLITE3_DISABLE_OBSERVABILITY=1 \
   --mount "type=bind,src=${PMS_CONFIG_DIR},dst=/config" \
   --mount "type=bind,src=${ARTIFACT_DIR_ABS}/libsqlite3.so,dst=/usr/lib/plexmediaserver/lib/libsqlite3.so,readonly" \

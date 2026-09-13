@@ -36,15 +36,17 @@ be unique in the target binary.
 
 ## Supported Surface
 
-The supported Plex pool-patch surface is keyed by `server_id` rows in
-`pins/runtime-support.tsv`.
+The Plex pool-patch pin surface is keyed by `server_id` rows in
+`pins/runtime-support.tsv`. `supported` and `shadow_eligible` rows enter the mod
+support window.
 
-| Server ID | Image ref | Compat group |
-|---|---|---|
-| `plex-1.43.1` | `ghcr.io/linuxserver/plex:1.43.1` | `icu69` |
-| `plex-1.43.2` | `ghcr.io/linuxserver/plex:1.43.2` | `icu69` |
+| Server ID | Image ref | Compat group | Status |
+|---|---|---|---|
+| `plex-1.43.1` | `ghcr.io/linuxserver/plex:1.43.1` | `icu69` | `supported` |
+| `plex-1.43.2` | `ghcr.io/linuxserver/plex:1.43.2` | `icu69` | `supported` |
+| `plex-1.43.4` | `ghcr.io/linuxserver/plex:1.43.4` | `icu69` | `shadow_eligible` |
 
-For each supported `server_id` and arch, the curated Plex detector trust-anchor
+For each listed `server_id` and arch, the curated Plex detector trust-anchor
 SHAs live in `pins/runtime-baselines.tsv`. PMS has three exact runtime states:
 `plex_pms:pristine` is pool-original with OLD source id, `plex_pms:patched` is
 pool-patched with OLD source id, and `plex_pms:source-id-patched` is
@@ -84,12 +86,23 @@ A review row binds the full site tuple. Any change to `server_id`, `arch`,
 
 These pool-size-2 sites are for a different database and must not be patched:
 
-| Arch | Binary | File offset | VA |
-|---|---|---:|---:|
-| `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xaf660b` | `0xaf760b` |
-| `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x372be9` | `0x373be9` |
-| `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Server` | `0x9f7868` | `0xa07868` |
-| `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x32f6d0` | `0x33f6d0` |
+| Server ID | Arch | Binary | File offset | VA |
+|---|---|---|---:|---:|
+| `plex-1.43.2` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xaf660b` | `0xaf760b` |
+| `plex-1.43.2` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x372be9` | `0x373be9` |
+| `plex-1.43.2` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Server` | `0x9f7868` | `0xa07868` |
+| `plex-1.43.2` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x32f6d0` | `0x33f6d0` |
+| `plex-1.43.4` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xb3411d` | `0xb3511d` |
+| `plex-1.43.4` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x371d6d` | `0x372d6d` |
+| `plex-1.43.4` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xa2e618` | `0xa3e618` |
+| `plex-1.43.4` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x32e154` | `0x33e154` |
+
+Commit `a364758` re-derived the four `plex-1.43.2` exclusion rows from that
+version's pinned images. The four `plex-1.43.4` rows satisfy the
+VA-to-file-offset method above: each x86_64 VA equals its file offset plus
+`0x1000`, and each arm64 VA equals its file offset plus `0x10000`. The source
+of those virtual addresses is not recorded. A later re-derivation has nothing
+recorded against which to check them.
 
 ## Runtime Mechanism
 
@@ -97,10 +110,8 @@ The Phase 04 Plex patch oneshot passes each target binary path, its selected
 pristine detector SHA (`detect ...:pristine`), and one or more site tuples to
 the runtime patcher. The PMS call additionally receives its selected patched
 detector SHA (`detect ... plex_pms:patched`) as the expected pool-patched SHA, plus
-the 84-byte OLD and NEW SQLite source ids. OLD comes from the staged
-`sqlite_source_id_guard` column in `pins/library-compat-groups.tsv`; NEW comes
-from the staged canonical `SQLITE_SOURCE_ID` in `pins/versions.env`, with its
-`%20` sequences decoded to spaces.
+the 84-byte OLD and NEW SQLite source ids. Both values come from the selected
+version and architecture's `source-id|1` row in `baked-pins.txt`.
 
 The patcher reads exactly 16 bytes at each tuple offset. A pristine binary is
 patchable only when every site matches `original_hex` and the current binary

@@ -159,6 +159,9 @@ for required in [
 ]:
     require_member(required)
 
+if any(name == "opt/sqlite3-lsio-mod/pins" or name.startswith("opt/sqlite3-lsio-mod/pins/") for name in members):
+    fail("layer contains staged pin source")
+
 runtime_arches = {
     "amd64": ["linux-x86_64-v2", "linux-x86_64-v3"],
     "arm64": ["linux-arm64"],
@@ -174,11 +177,13 @@ for line in baked_pins_text.splitlines():
     fields = line.split("|")
     if fields[0] != "artifact":
         continue
-    if len(fields) != 9:
+    if len(fields) != 10:
         fail(f"malformed artifact row in baked-pins.txt: {line}")
-    _, version, row_mod, _server_id, runtime_arch, _compat_group, relpath, _target_path, _sha = fields
-    if version != "1":
+    _, version, row_mod, _server_id, runtime_arch, _compat_group, relpath, _target_path, _sha, support_status = fields
+    if version != "2":
         fail(f"unsupported artifact row version in baked-pins.txt: {version}")
+    if support_status not in {"supported", "shadow_eligible"}:
+        fail(f"unsupported artifact row status in baked-pins.txt: {support_status}")
     if row_mod != mod:
         fail(f"artifact row mod mismatch in baked-pins.txt: {row_mod} != {mod}")
     if runtime_arch not in runtime_arches:
@@ -194,7 +199,6 @@ for relpath in artifact_relpaths:
 
 if mod == "plex":
     require_member("opt/sqlite3-lsio-mod/lib/plex-patch.sh")
-    require_member("opt/sqlite3-lsio-mod/pins/library-compat-groups.tsv")
 
 if any(name.startswith("root-fs/") for name in members):
     fail("layer contains root-fs prefix instead of root filesystem paths")

@@ -132,7 +132,7 @@ setup_case() {
   pms_patched="ff112233445566778899aabbccddeeff"
   scanner_orig="102132435465768798a9bacbdcedfe0f"
   scanner_patched="ef2132435465768798a9bacbdcedfe0f"
-  source_id_old="$(awk -F '\t' '$2 == "plex" { print $5 }' pins/library-compat-groups.tsv)"
+  source_id_old="$(awk -F '\t' '$1 == "plex" && $2 == "plex-1.43.2" { print $8 }' pins/runtime-support.tsv)"
   # shellcheck source=pins/versions.env
   . pins/versions.env
   source_id_new="${SQLITE_SOURCE_ID//%20/ }"
@@ -151,20 +151,17 @@ setup_case() {
   scanner_patched_sha="$(sha_file "$case_root/scanner-patched")"
 
   cat > "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_PINS
-meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
+meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z
 detect|1|plex|plex-patch|linux-arm64|plex_pms:pristine|$pms_path|$pms_sha
 detect|1|plex|plex-patch|linux-arm64|plex_pms:patched|$pms_path|$pms_patched_sha
 detect|1|plex|plex-patch|linux-arm64|plex_pms:source-id-patched|$pms_path|$pms_source_id_patched_sha
 detect|1|plex|plex-patch|linux-arm64|plex_scanner:pristine|$scanner_path|$scanner_sha
 detect|1|plex|plex-patch|linux-arm64|plex_scanner:patched|$scanner_path|$scanner_patched_sha
-artifact|1|plex|plex-patch|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|$target_path|$artifact_sha
+artifact|2|plex|plex-patch|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|$target_path|$artifact_sha|supported
+source-id|1|plex|plex-patch|linux-arm64|$source_id_old|$source_id_new
 pool-site|1|plex|plex-patch|linux-arm64|$pms_path|pms-site|0|0|$pms_orig|$pms_patched
 pool-site|1|plex|plex-patch|linux-arm64|$scanner_path|scanner-site|0|0|$scanner_orig|$scanner_patched
 EOF_PINS
-
-  mkdir -p "$fixture/opt/sqlite3-lsio-mod/pins"
-  cp pins/library-compat-groups.tsv "$fixture/opt/sqlite3-lsio-mod/pins/library-compat-groups.tsv"
-  cp pins/versions.env "$fixture/opt/sqlite3-lsio-mod/pins/versions.env"
 
   script_copy="$case_root/run"
   cp lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-plexpatch/run "$script_copy"
@@ -221,24 +218,70 @@ run_not_current_reason() {
   assert_contains 'event=skip-sqlite-not-current' "$phase_log" "plexpatch skip log"
 }
 
-run_ambiguous_source_id_pin() {
-  setup_case ambiguous_source_id_pin
-  printf 'SQLITE_SOURCE_ID=2000-01-01%%2000:00:00%%20%s\n' \
-    '0000000000000000000000000000000000000000000000000000000000000000' \
-    >> "$fixture/opt/sqlite3-lsio-mod/pins/versions.env"
+run_per_server_old() {
+  setup_case per_server_old
+  source_id_other='2000-01-01 00:00:00 0000000000000000000000000000000000000000000000000000000000000000'
+  cat >>"$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" <<EOF_OTHER_SERVER
+artifact|2|plex|plex-other|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|$target_path|$artifact_sha|supported
+source-id|1|plex|plex-other|linux-arm64|$source_id_other|$source_id_new
+EOF_OTHER_SERVER
   run_phase
-  assert_window_hex "$pms_path" 0 "$pms_orig" "PMS changed with ambiguous source-id pin"
-  assert_source_id "$pms_path" "$source_id_old" "PMS source id changed with ambiguous source-id pin"
-  assert_contains 'event=missing-source-id-pin' "$phase_log" "ambiguous source-id pin warning"
+  assert_source_id "$pms_path" "$source_id_new" "selected server did not use its own OLD source id"
+  assert_contains "event=source-id-patched binary=$pms_path" "$phase_log" "selected server source-id log"
 }
 
-run_invalid_source_id_pin() {
-  setup_case invalid_source_id_pin
-  printf 'SQLITE_SOURCE_ID=invalid\n' > "$fixture/opt/sqlite3-lsio-mod/pins/versions.env"
+run_other_server_old() {
+  setup_case other_server_old
+  source_id_other='2000-01-01 00:00:00 0000000000000000000000000000000000000000000000000000000000000000'
+  write_pms_file "$pms_path" "$pms_orig" "$source_id_other"
+  other_sha="$(sha_file "$pms_path")"
+  awk 'BEGIN { FS=OFS="|" } $1=="detect" && $6=="plex_pms:pristine" { $8=sha } { print }' sha="$other_sha" \
+    "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" >"$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp"
+  mv "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp" "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt"
+  run_phase phase.log 1
+  assert_source_id "$pms_path" "$source_id_other" "other server OLD changed"
+  assert_window_hex "$pms_path" 0 "$pms_orig" "other server OLD changed pool bytes"
+  assert_contains 'event=source-id-match-count' "$phase_log" "other server OLD count warning"
+  assert_contains 'count=0' "$phase_log" "other server OLD count"
+  [ ! -e "$pms_path.bundled.bak" ] || fail "other server OLD created a backup"
+}
+
+run_selected_old_twice() {
+  setup_case selected_old_twice
+  write_pms_file "$pms_path" "$pms_orig" "$source_id_old$source_id_old"
+  twice_sha="$(sha_file "$pms_path")"
+  awk 'BEGIN { FS=OFS="|" } $1=="detect" && $6=="plex_pms:pristine" { $8=sha } { print }' sha="$twice_sha" \
+    "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" >"$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp"
+  mv "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp" "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt"
+  run_phase phase.log 1
+  assert_source_id "$pms_path" "$source_id_old" "duplicate selected OLD changed"
+  assert_window_hex "$pms_path" 0 "$pms_orig" "duplicate selected OLD changed pool bytes"
+  assert_contains 'event=source-id-match-count' "$phase_log" "duplicate selected OLD count warning"
+  assert_contains 'count=2' "$phase_log" "duplicate selected OLD count"
+  [ ! -e "$pms_path.bundled.bak" ] || fail "duplicate selected OLD created a backup"
+}
+
+run_missing_source_id_row() {
+  setup_case missing_source_id_row
+  awk -F'|' '$1!="source-id" { print }' "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" >"$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp"
+  mv "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp" "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt"
   run_phase
-  assert_window_hex "$pms_path" 0 "$pms_orig" "PMS changed with invalid source-id pin"
-  assert_source_id "$pms_path" "$source_id_old" "PMS source id changed with invalid source-id pin"
-  assert_contains 'event=invalid-source-id-pin' "$phase_log" "invalid source-id pin warning"
+  assert_source_id "$pms_path" "$source_id_old" "missing source-id row changed PMS"
+  assert_window_hex "$pms_path" 0 "$pms_orig" "missing source-id row changed pool bytes"
+  assert_contains 'event=missing-source-id-row' "$phase_log" "missing selected source-id row warning"
+  [ ! -e "$pms_path.bundled.bak" ] || fail "missing source-id row created a backup"
+}
+
+run_invalid_source_id_row() {
+  setup_case invalid_source_id_row
+  awk 'BEGIN { FS=OFS="|" } $1=="source-id" { $6=substr($6, 1, 83) } { print }' \
+    "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt" >"$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp"
+  mv "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt.tmp" "$fixture/opt/sqlite3-lsio-mod/baked-pins.txt"
+  run_phase
+  assert_source_id "$pms_path" "$source_id_old" "invalid source-id row changed PMS"
+  assert_window_hex "$pms_path" 0 "$pms_orig" "invalid source-id row changed pool bytes"
+  assert_contains 'event=invalid-source-id-row' "$phase_log" "invalid selected source-id row warning"
+  [ ! -e "$pms_path.bundled.bak" ] || fail "invalid source-id row created a backup"
 }
 
 run_repeated_scanner_recovery() {
@@ -277,7 +320,7 @@ run_pms_failure_is_terminal() {
 
 wanted_case="${1:-}"
 ran=0
-for name in data_driven_detector_path pool_patched_input not_current_reason ambiguous_source_id_pin invalid_source_id_pin repeated_scanner_recovery pms_failure_is_terminal; do
+for name in data_driven_detector_path pool_patched_input not_current_reason per_server_old other_server_old selected_old_twice missing_source_id_row invalid_source_id_row repeated_scanner_recovery pms_failure_is_terminal; do
   if case_selected "$wanted_case" "$name"; then
     "run_${name}"
     ran=1

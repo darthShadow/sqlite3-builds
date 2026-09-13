@@ -44,6 +44,10 @@ do
   [ "$(sha256_of "$runtime")" = "$expected_icu" ] || { log_warn "mod=plex phase=${phase_name} event=runtime-icu-mismatch path=${runtime}"; exit 0; }
 done
 [ -f "$target_path" ] || { log_warn "mod=plex phase=${phase_name} event=missing-target target_path=${target_path}"; exit 0; }
+sqlite3_mod_apply_shadow_decision "plex" "$selected_arch" "$baked_pins" "$server_id" || {
+  log_warn "mod=plex phase=${phase_name} event=invalid-shadow-decision server_id=${server_id}"
+  exit 0
+}
 if selected_artifact_is_current "plex" "$selected_arch" "$baked_pins" "$server_id"; then
   log_info "mod=plex phase=${phase_name} event=skip-already-current target_path=${target_path}"
   exit 0

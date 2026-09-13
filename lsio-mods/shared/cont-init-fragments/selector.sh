@@ -48,7 +48,7 @@ selector_join_matches() {
 }
 
 select_supported_server() {
-  local mod arch manifest required_roles
+  local mod arch manifest required_roles support_status
   mod="$1"
   arch="$2"
   manifest="$3"
@@ -173,7 +173,26 @@ select_supported_server() {
 
   case "${#complete_matches[@]}" in
     1)
-      printf '%s\n' "${complete_matches[0]}"
+      server_id="${complete_matches[0]}"
+      if ! support_status="$(manifest_parser_selected_artifact_status "$mod" "$arch" "$manifest" "$server_id")"; then
+        printf '%s\n' "$server_id"
+        return 0
+      fi
+      case "$support_status" in
+        supported)
+          printf '%s\n' "$server_id"
+          ;;
+        shadow_eligible)
+          if [ "${SQLITE3_DISABLE_SHADOW_MODE:-}" = "0" ]; then
+            printf '%s\n' "$server_id"
+          else
+            selector_warn "$mod" "$arch" "shadow-not-enabled" "server_id=${server_id} support_status=${support_status}"
+          fi
+          ;;
+        *)
+          selector_warn "$mod" "$arch" "invalid-support-status" "server_id=${server_id} support_status=${support_status}"
+          ;;
+      esac
       return 0
       ;;
     0)
@@ -199,6 +218,14 @@ select_supported_server() {
 
 selected_artifact_row() {
   manifest_parser_selected_artifact_row "$@"
+}
+
+selected_artifact_status() {
+  manifest_parser_selected_artifact_status "$@"
+}
+
+selected_source_id_row() {
+  manifest_parser_selected_source_id_row "$@"
 }
 
 selected_unsupported_row() {
@@ -236,6 +263,37 @@ selected_pristine_detector_row() {
 
 selected_patched_detector_row() {
   manifest_parser_selected_patched_detector_row "$@"
+}
+
+sqlite3_mod_apply_shadow_decision() {
+  local mod arch manifest server_id support_status env_dir final_path tmp_path
+  mod="$1"
+  arch="$2"
+  manifest="$3"
+  server_id="$4"
+  support_status="$(selected_artifact_status "$mod" "$arch" "$manifest" "$server_id")" || return 1
+  if [ "$support_status" = "shadow_eligible" ]; then
+    log_info "mod=${mod} event=shadow-active arch=${arch} server_id=${server_id} support_status=${support_status}"
+    return 0
+  fi
+  [ "$support_status" = "supported" ] || return 1
+  [ "${SQLITE3_DISABLE_SHADOW_MODE:-}" = "0" ] || return 0
+  env_dir="${sqlite3_mod_container_env_dir:-/run/s6/container_environment}"
+  final_path="${env_dir}/SQLITE3_DISABLE_SHADOW_MODE"
+  if [ ! -d "$env_dir" ]; then
+    log_warn "mod=${mod} event=shadow-override-failed reason=missing-container-environment path=${env_dir}"
+    return 0
+  fi
+  tmp_path="$(mktemp "${env_dir}/.SQLITE3_DISABLE_SHADOW_MODE.XXXXXX")" || {
+    log_warn "mod=${mod} event=shadow-override-failed reason=write-failed path=${final_path}"
+    return 0
+  }
+  if ! printf '1\n' >"$tmp_path" || ! mv -f "$tmp_path" "$final_path"; then
+    rm -f "$tmp_path"
+    log_warn "mod=${mod} event=shadow-override-failed reason=write-failed path=${final_path}"
+    return 0
+  fi
+  log_info "mod=${mod} event=shadow-setting-overridden arch=${arch} server_id=${server_id} path=${final_path}"
 }
 
 selected_artifact_is_current() {

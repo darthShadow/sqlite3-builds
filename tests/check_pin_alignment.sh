@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # shellcheck disable=SC2016
 set -eu
 
@@ -14,7 +14,35 @@ fail() {
 require_line() {
   file="$1"
   line="$2"
-  grep -Fxq -- "$line" "$file" || fail "$file missing exact line: $line"
+  PIN_ALIGNMENT_REQUIRED_LINE="$line" awk '
+    BEGIN { wanted = ENVIRON["PIN_ALIGNMENT_REQUIRED_LINE"] }
+    function active_text(raw, text, trimmed) {
+      text = raw
+      trimmed = text
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (in_block_comment) {
+        if (trimmed ~ /\*\//) in_block_comment = 0
+        return ""
+      }
+      if (in_html_comment) {
+        if (trimmed ~ /-->/) in_html_comment = 0
+        return ""
+      }
+      if (trimmed ~ /^\/\*/) {
+        if (trimmed !~ /\*\//) in_block_comment = 1
+        return ""
+      }
+      if (trimmed ~ /^<!--/) {
+        if (trimmed !~ /-->/) in_html_comment = 1
+        return ""
+      }
+      if (trimmed ~ /^#[[:space:]]/ || trimmed == "#" ||
+          trimmed ~ /^\/\// || trimmed ~ /^<!--/) return ""
+      return text
+    }
+    active_text($0) == wanted { found = 1; exit }
+    END { exit(found ? 0 : 1) }
+  ' "$file" || fail "$file missing exact line: $line"
 }
 
 require_nearby_line() {
@@ -142,8 +170,29 @@ require_range_order() {
       end_count++
       active = 0
     }
+    {
+      source_line = $0
+      trimmed = source_line
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (in_block_comment) {
+        if (trimmed ~ /\*\//) in_block_comment = 0
+        source_line = ""
+      } else if (in_html_comment) {
+        if (trimmed ~ /-->/) in_html_comment = 0
+        source_line = ""
+      } else if (trimmed ~ /^\/\*/) {
+        if (trimmed !~ /\*\//) in_block_comment = 1
+        source_line = ""
+      } else if (trimmed ~ /^<!--/) {
+        if (trimmed !~ /-->/) in_html_comment = 1
+        source_line = ""
+      }
+      if (trimmed ~ /^#[[:space:]]/ || trimmed == "#" ||
+          trimmed ~ /^\/\// ||
+          trimmed ~ /^<!--/) source_line = ""
+    }
     active && next_wanted < wanted_count &&
-      index($0, wanted[next_wanted + 1]) != 0 {
+      index(source_line, wanted[next_wanted + 1]) != 0 {
       next_wanted++
     }
     END {
@@ -697,8 +746,6 @@ assert_eq 'PMASZ compile<->runtime alignment' "$build_pmasz" "$rt_pmasz"
 
 reject_pattern scripts/optimize_media_servers.sh 'versions[.]env'
 require_line scripts/optimize_media_servers.sh "    local expected_source_id=\"${sqlite_source_id_decoded}\""
-require_line lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-plexpatch/run 'versions_env="/opt/sqlite3-lsio-mod/pins/versions.env"'
-require_line lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-plexpatch/run 'source_id_new="${source_id_new_encoded//%20/ }"'
 require_line tools/lsio-mod/render-lsio-mod-baked-pins.sh 'versions_env="${RENDER_LSIO_MOD_VERSIONS_ENV:-pins/versions.env}"'
 require_line tools/lsio-mod/render-lsio-mod-baked-pins.sh '  plex_source_id_new="${encoded_source_id//%20/ }"'
 reject_pattern lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-plexpatch/run "source_id_new='[0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]][0-9]{2}:[0-9]{2}:[0-9]{2}[[:space:]][0-9a-f]{64}'"
@@ -904,11 +951,11 @@ require_range_token_count src/emby_fts_rewrite.c \
   'Emby mixed Latest producer manifest'
 require_range_token_count src/emby_fts_rewrite.c \
   '__attribute__((visibility("hidden"))) int emby_fts_rewrite_prepare(' \
-  __EOF__ OBS_MODE_EMBY_FTS 5 'Emby FTS producer manifest'
+  __EOF__ OBS_MODE_EMBY_FTS 6 'Emby FTS producer and shadow logger manifest'
 plex_mode_token_count="$(grep -Eo 'OBS_MODE_PLEX_[A-Z_]+' src/plex_fts_rewrite.c | wc -l | tr -d ' ')"
 emby_mode_token_count="$(grep -Eo 'OBS_MODE_EMBY_[A-Z_]+' src/emby_fts_rewrite.c | wc -l | tr -d ' ')"
 assert_eq 'Plex producer token total' 13 "$plex_mode_token_count"
-assert_eq 'Emby producer token total' 61 "$emby_mode_token_count"
+assert_eq 'Emby producer token total' 62 "$emby_mode_token_count"
 
 raw_mode_wire_ere='"(fts[+]tag_type|guid[+]like-null|taggings[+]membership|ondeck|fts[+]membership|fanout[+]browse|fanout[+]favorites|fanout[+]links_search|fanout[+]people|fanout[+]resume|fanout[+]resume_simple|fanout[+]similar|dashboard[+]episodes_latest|dashboard[+]movies_latest|dashboard[+]mixed_latest)"'
 for file in \
@@ -930,11 +977,11 @@ reject_pattern src/observability.h 'const char \*mode'
 require_line src/observability.c '        obs_logf("observability",'
 require_line src/observability.c '            "event=obs_mode_unregistered mode_id=%" PRId32 " site=%s",'
 require_range_order src/observability.c \
-  '__attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(' \
+  'static void obs_log_verified_rewrite(' \
   '__attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_skipped(' \
-  'rewrite applied mode validation' \
+  'verified rewrite mode validation' \
   'if (obs_is_disabled()) return;' \
-  'metadata = obs_rewrite_mode_lookup(mode, "rewrite_applied");' \
+  'metadata = obs_rewrite_mode_lookup(mode, site);' \
   'state = obs_connection_state_get(db, 1);' \
   '&state->applied_counts[mode_index]' \
   'corr_result = obs_corr_set_observe(corr_set, corr);' \
@@ -1160,8 +1207,8 @@ done
 reject_pattern .github/workflows/sqlite-build.yml 'env\.(PLEX|EMBY)_.*TAG'
 reject_pattern .github/workflows/sqlite-build.yml '\$(PLEX|EMBY)_.*TAG'
 reject_pattern tools/ci/mod-bake-smoke.sh '(PLEX|EMBY)_.*TAG'
-require_pattern tools/lsio-mod/render-lsio-mod-baked-pins.sh "printf '# baked-pins schema=3\\\\n'" 'schema-v3 render comment'
-require_pattern tools/lsio-mod/render-lsio-mod-baked-pins.sh "printf 'meta[|]3[|]release_tag[|]%s[|]generated_at[|]%s\\\\n'" 'schema-v3 meta render'
+require_pattern tools/lsio-mod/render-lsio-mod-baked-pins.sh "printf '# baked-pins schema=4\\\\n'" 'schema-v4 render comment'
+require_pattern tools/lsio-mod/render-lsio-mod-baked-pins.sh "printf 'meta[|]4[|]release_tag[|]%s[|]generated_at[|]%s\\\\n'" 'schema-v4 meta render'
 require_line lsio-mods/shared/cont-init-fragments/manifest-parser.sh '    plex\|plex_pms:pristine|plex\|plex_pms:patched|plex\|plex_pms:source-id-patched|plex\|plex_scanner:pristine|plex\|plex_scanner:patched) return 0 ;;'
 require_line lsio-mods/shared/cont-init-fragments/selector.sh '    plex\|plex_pms:pristine|plex\|plex_pms:patched|plex\|plex_pms:source-id-patched) printf '\''%s\n'\'' "plex_pms" ;;'
 require_line tools/lsio-mod/render-lsio-mod-baked-pins.sh '    plex\|plex_pms:pristine|plex\|plex_pms:patched|plex\|plex_scanner:pristine|plex\|plex_scanner:patched) return 0 ;;'
@@ -1173,9 +1220,32 @@ require_line tools/ci/mod-bake-smoke.sh '      plex_pms_render_args+=(--plex-pms
 reject_pattern pins/runtime-baselines.tsv '^detect[[:space:]]+plex[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+plex_pms:source-id-patched[[:space:]]'
 require_line tools/lsio-mod/stage-lsio-mod.sh 'cp lsio-mods/shared/cont-init-fragments/*.sh "$output_dir/root-fs/opt/sqlite3-lsio-mod/lib/"'
 require_line tools/lsio-mod/stage-lsio-mod.sh 'cp "$baked_pins" "$output_dir/root-fs/opt/sqlite3-lsio-mod/baked-pins.txt"'
-require_line tools/lsio-mod/stage-lsio-mod.sh '  cp pins/versions.env "$output_dir/root-fs/opt/sqlite3-lsio-mod/pins/versions.env"'
+reject_pattern tools/lsio-mod/stage-lsio-mod.sh '/opt/sqlite3-lsio-mod/pins'
 require_line tests/stage_lsio_mod_baked_pins_test.sh 'grep -Fq '\''|plex_pms:source-id-patched|'\'' "$plex_staged/root-fs/opt/sqlite3-lsio-mod/baked-pins.txt" ||'
-require_line tests/stage_lsio_mod_baked_pins_test.sh 'cmp -s pins/versions.env "$plex_staged/root-fs/opt/sqlite3-lsio-mod/pins/versions.env" ||'
+require_line tests/stage_lsio_mod_baked_pins_test.sh '[ ! -e "$plex_staged/root-fs/opt/sqlite3-lsio-mod/pins" ] ||'
+# GitHub runners ship grep, sed, and awk but not ripgrep; a CI-run script that calls it exits 127 or, inside an if condition, silently skips its check.
+# The bracketed [g] keeps this line from matching itself.
+ci_rg_status=0
+ci_rg_hits="$(grep -rIEn -e '(^|[^A-Za-z0-9_./-])r[g]( |$)' \
+  .github tests tools build scripts lsio-mods docker-build-base docker-cli docker-library)" || ci_rg_status=$?
+[ "$ci_rg_status" -le 1 ] || fail "ripgrep call search failed with exit $ci_rg_status"
+if [ -n "$ci_rg_hits" ]; then
+  printf '%s\n' "$ci_rg_hits" >&2
+  fail 'CI-run scripts must not call rg: it is not installed on the runners'
+fi
+stale_schema_status=0
+stale_schema_hits="$(grep -rIEn -e 'meta[|]3[|]|artifact[|]1[|]|schema=3|manifest-v3[.]template' \
+  --exclude=manifest-v3.template \
+  --exclude=manifest_parser_test.sh \
+  --exclude=stage_lsio_mod_baked_pins_test.sh \
+  --exclude=check_pin_alignment.sh \
+  --exclude=check_pin_alignment_negative_test.sh \
+  lsio-mods tools/lsio-mod tests)" || stale_schema_status=$?
+[ "$stale_schema_status" -le 1 ] || fail "stale schema-v3 search failed with exit $stale_schema_status"
+if [ -n "$stale_schema_hits" ]; then
+  printf '%s\n' "$stale_schema_hits" >&2
+  fail 'stale schema-v3 runtime contract outside approved legacy fixtures'
+fi
 require_pattern docs/baked-pins-schema.md 'exactly one `plex_pms:pristine`, `plex_pms:patched`, `plex_pms:source-id-patched`, `plex_scanner:pristine`, and `plex_scanner:patched`' 'five-role Plex detector schema'
 require_pattern docs/runtime-baseline-derivation.md '`plex_pms:source-id-patched` is computed during manifest rendering' 'PMS source-id-patched render-time derivation contract'
 
@@ -1196,10 +1266,10 @@ awk -F '\t' '
     if ($0 ~ /^[[:space:]]*($|#)/ || $1 == "compat_group") {
       next
     }
-    if (NF != 9) {
+    if (NF != 8) {
       die("malformed compat group row at line " FNR)
     }
-    for (i = 1; i <= 9; i++) {
+    for (i = 1; i <= 8; i++) {
       nonempty("compat group field " i " at line " FNR, $i)
     }
     if (!valid_mod($2)) {
@@ -1212,18 +1282,18 @@ awk -F '\t' '
       die("duplicate compat group for mod: " $2)
     }
     if ($2 == "plex") {
-      if ($6 == "-" || $7 == "-") {
+      if ($5 == "-" || $6 == "-") {
         die("Plex compat group missing ICU source fields: " $1)
       }
-      if ($8 != "libicuucplex.so.69;libicui18nplex.so.69;libicudataplex.so.69") {
+      if ($7 != "libicuucplex.so.69;libicui18nplex.so.69;libicudataplex.so.69") {
         die("Plex compat group linked ICU sonames drift: " $1)
       }
     }
-    if ($2 == "emby" && ($6 != "-" || $7 != "-" || $8 != "-")) {
+    if ($2 == "emby" && ($5 != "-" || $6 != "-" || $7 != "-")) {
       die("Emby compat group must not carry ICU fields: " $1)
     }
     compat_mod[$1] = $2
-    compat_smoke[$1] = $9
+    compat_smoke[$1] = $8
     mod_group[$2] = $1
     next
   }
@@ -1231,10 +1301,10 @@ awk -F '\t' '
     if ($0 ~ /^[[:space:]]*($|#)/ || $1 == "mod") {
       next
     }
-    if (NF != 7) {
+    if (NF != 8) {
       die("malformed runtime support row at line " FNR)
     }
-    for (i = 1; i <= 7; i++) {
+    for (i = 1; i <= 8; i++) {
       nonempty("runtime support field " i " at line " FNR, $i)
     }
     if (!valid_mod($1)) {
@@ -1246,9 +1316,16 @@ awk -F '\t' '
     if (compat_mod[$4] != $1) {
       die("runtime support compat_group/mod mismatch at line " FNR ": " $4)
     }
-    if ($5 == "supported") {
+    active = ($5 == "supported" || $5 == "shadow_eligible")
+    if ($1 == "plex" && active && $8 !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9a-f]{64}$/) {
+      die("active Plex runtime support row needs an 84-byte bundled SQLite source id: " $2)
+    }
+    if ($1 == "emby" && $8 != "-") {
+      die("Emby runtime support row must use - bundled SQLite source id: " $2)
+    }
+    if (active) {
       if ($2 in server_compat) {
-        die("duplicate supported server_id: " $2)
+        die("duplicate active server_id: " $2)
       }
       server_compat[$2] = $4
       supported_by_mod[$1]++
@@ -1286,6 +1363,130 @@ require_line docker-library/Dockerfile 'FROM ${BASE_IMAGE} AS base-generic'
 require_line docker-library/Dockerfile 'ARG BASEIMAGE_ALPINE'
 require_line docker-library/Dockerfile 'FROM ${BASEIMAGE_ALPINE} AS base-plex'
 require_line docker-library/Dockerfile "      generic_glibc_max=\"${GENERIC_GLIBC_MAX}\"; \\"
+check_shadow_mode_contract() {
+  local exclusion_table
+  require_line src/observability.c '    const char *shadow_mode = getenv("SQLITE3_DISABLE_SHADOW_MODE");'
+  require_range_order src/observability.c \
+    'static void obs_init_once(void) {' \
+    '__attribute__((constructor(101)))' \
+    'shadow mode literal-0 semantics' \
+    'const char *applied_sql = getenv("SQLITE3_DISABLE_REWRITE_APPLIED_SQL");' \
+    'const char *shadow_mode = getenv("SQLITE3_DISABLE_SHADOW_MODE");' \
+    '&g_rewrite_shadow,' \
+    '(shadow_mode && strcmp(shadow_mode, "0") == 0) ? 1 : 0,' \
+    'memory_order_release'
+  reject_pattern src/observability.c 'strcmp\(shadow_mode, "1"\)[[:space:]]*==[[:space:]]*0'
+  require_pattern src/observability.c '"event=%s target=%s mode=%s db=%p sample=%s "' 'parameterized rewrite event'
+  require_line src/observability.c '        "rewrite_shadowed", "rewrite_shadowed", mode, db,'
+  require_line src/observability.c '    obs_logf("observability", "event=rewrite_shadow_mode state=on");'
+  assert_eq 'Plex shadow commit-point count' 1 "$(grep -Fc 'if (obs_rewrite_shadow_enabled()) {' src/plex_fts_rewrite.c)"
+  assert_eq 'Emby shadow commit-point count' 2 "$(grep -Fc 'if (obs_rewrite_shadow_enabled()) {' src/emby_fts_rewrite.c)"
+  require_range_order src/plex_fts_rewrite.c \
+    'static int plex_prepare_rewritten_sql(' \
+    '__attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(' \
+    'Plex shadow branch ordering' \
+    'if (obs_rewrite_shadow_enabled()) {' \
+    'obs_log_rewrite_shadowed(' \
+    'free(rewritten);' \
+    'return plex_retry_original_after_rewrite_failure(' \
+    'plex_log_rewrite_applied('
+  require_range_order src/emby_fts_rewrite.c \
+    'static int emby_slow_rewrite_prepare(' \
+    '__attribute__((visibility("hidden"))) int emby_fts_rewrite_prepare(' \
+    'Emby slow shadow commit point' \
+    'if (obs_rewrite_shadow_enabled()) {' \
+    'obs_log_rewrite_shadowed(' \
+    'free(candidate.sql);' \
+    'return emby_retry_original_after_rewrite_failure(' \
+    'emby_log_rewrite_applied('
+  require_range_order src/emby_fts_rewrite.c \
+    '__attribute__((visibility("hidden"))) int emby_fts_rewrite_prepare(' \
+    __EOF__ \
+    'Emby FTS shadow commit point' \
+    'maybe_log_l1_l2_mismatch(db, zSql, &slots);' \
+    'if (obs_rewrite_shadow_enabled()) {' \
+    'obs_log_rewrite_shadowed(' \
+    'free(rewritten);' \
+    'return emby_retry_original_after_rewrite_failure(' \
+    'emby_log_rewrite_applied('
+  for file in tests/plex_fts_rewrite_smoke.c tests/emby_fts_rewrite_smoke.c tests/stmt_trace_smoke.c; do
+    grep -Fq -- '"event=rewrite_shadowed target=' "$file" ||
+      fail "shadow record assertion missing from $file"
+  done
+  catalogue_rows=0
+  while IFS='|' read -r _suffix target mode _logger_label _eligible; do
+    catalogue_rows=$((catalogue_rows + 1))
+    case "$target" in
+      plex)
+        grep -Fq -- "\"event=rewrite_shadowed target=${target} mode=${mode}\"" \
+          tests/plex_fts_rewrite_smoke.c ||
+          fail "Plex shadow record assertion missing: mode=${mode}"
+        ;;
+      emby)
+        grep -Fq -- "\"event=rewrite_shadowed target=${target} mode=${mode}\"" \
+          tests/emby_fts_rewrite_smoke.c ||
+          fail "Emby shadow record assertion missing: mode=${mode}"
+        ;;
+    esac
+  done < <(sed -nE 's/^[[:space:]]*X\(([^,]+),[[:space:]]*"([^"]+)",[[:space:]]*"([^"]+)",[[:space:]]*"([^"]+)",[[:space:]]*([01])\).*/\1|\2|\3|\4|\5/p' src/rewrite_modes.h)
+  assert_eq 'rewrite shadow catalogue row count' 15 "$catalogue_rows"
+  grep -Fq -- 'run_child("shadow-enabled-match",' \
+    tests/plex_fts_rewrite_prepare_bench.c ||
+    fail 'Plex shadow-enabled prepare benchmark missing'
+  grep -Fq -- 'run_child("shadow-enabled-match",' \
+    tests/emby_fts_rewrite_prepare_bench.c ||
+    fail 'Emby shadow-enabled prepare benchmark missing'
+  grep -Fq 'Literal `0` turns shadow mode on.' docs/env-vars.md ||
+    fail 'docs/env-vars.md shadow mode literal-0 polarity missing'
+  grep -Fq 'literal `0` enables shadow mode' CLAUDE.md ||
+    fail 'CLAUDE shadow mode literal-0 polarity missing'
+  grep -Fq 'Literal `0` enables shadow mode.' docs/invariants/sqlite3-builds.md ||
+    fail 'invariants shadow mode literal-0 polarity missing'
+  grep -Fq '`rewrite_shadowed` uses the same per-connection/per-mode first, new-correlation, and every-1024th sampler as `rewrite_applied`.' docs/architecture/observability.md ||
+    fail 'shadow event sampler contract missing'
+  grep -Fq '`SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1` removes source and rewritten SQL from both applied and shadow records.' docs/architecture/observability.md ||
+    fail 'shadow event privacy contract missing'
+  reject_pattern docs/baked-pins-schema.md '[.](sh|tsv):[0-9]' 'mutable line citation in baked pins schema'
+  reject_pattern docs/baked-pins-schema.md 'schema v3' 'stale schema-v3 current-state claim'
+  grep -Fq 'artifact|2|<mod>|<server_id>|<arch>|<compat_group>|<artifact_relpath>|<target_path>|<artifact_sha256>|<support_status>' docs/baked-pins-schema.md ||
+    fail 'artifact-v2 schema contract missing'
+  grep -Fq 'source-id|1|plex|<server_id>|<arch>|<old_source_id>|<new_source_id>' docs/baked-pins-schema.md ||
+    fail 'source-id schema contract missing'
+  grep -Fq 'Runtime SHA mismatch has no bypass environment variable.' docs/architecture.md ||
+    fail 'runtime SHA no-bypass sentence missing'
+  grep -Fq 'Shadow mode never bypasses detector, target, artifact, ICU, pool-site, review, source-id, or SHA gates.' docs/architecture.md ||
+    fail 'shadow no-bypass sentence missing'
+  exclusion_table="$(sed -n '/^## Exclusions$/,/^## /p' docs/plex-pool-patch-derivation.md)"
+  if grep -Eq '^\| `(linux-|/usr/)' <<<"$exclusion_table"; then
+    fail 'docs/plex-pool-patch-derivation.md contains rejected pattern: ^\| `(linux-|/usr/) (unversioned pool exclusion row)'
+  fi
+  assert_eq 'plex-1.43.2 exclusion row count' 4 "$(grep -Ec '^\| `plex-1[.]43[.]2` ' <<<"$exclusion_table")"
+  assert_eq 'plex-1.43.4 exclusion row count' 4 "$(grep -Ec '^\| `plex-1[.]43[.]4` ' <<<"$exclusion_table")"
+  reject_pattern docs/architecture/lsio-mods.md '/opt/sqlite3-lsio-mod/pins' 'staged source-pin path in runtime architecture'
+  require_line README.md 'For cold-start runtime support changes, see `docs/extending.md`. For the'
+  require_line README.md 'schema v4 `baked-pins.txt` contract and validator rules, see'
+  require_line docs/architecture.md '- `baked-pins.txt` uses schema v4 with metadata row'
+  require_line docs/architecture.md '- Shadow mode never bypasses detector, target, artifact, ICU, pool-site, review, source-id, or SHA gates.'
+  require_line docs/architecture/build.md 'Runtime support images live in `pins/runtime-support.tsv`. Library'
+  require_line docs/architecture/build.md 'For extension procedures, use `docs/extending.md`. For the schema v4 manifest'
+  require_line docs/architecture/lsio-mods.md '`baked-pins.txt` is the only runtime SHA and source-id authority. It uses schema v4 rows:'
+  require_line docs/architecture/lsio-mods.md '`shadow_eligible` installs only when `SQLITE3_DISABLE_SHADOW_MODE` is literal'
+  require_line docs/architecture/observability.md 'Shadow mode emits `rewrite_shadowed` after a candidate matches and verifies but'
+  require_line docs/architecture/observability.md '`SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1` removes source and rewritten SQL from both applied and shadow records.'
+  require_line docs/architecture/rewrite-engine.md 'verification. The Plex path has one common commit point in'
+  require_line docs/architecture/rewrite-engine.md 'At either commit point, shadow mode logs sampled `rewrite_shadowed`, finalizes'
+  require_line docs/architecture/smoke-tests.md '`tools/ci/lib/support-window.sh` is the sole CI selector for active runtime'
+  require_line docs/architecture/smoke-tests.md 'and `shadow_eligible` rows with their status. Release output and support-image'
+  require_line docs/extending.md '1. Add the eight-column `pins/runtime-support.tsv` row. Use'
+  require_line docs/extending.md '   Use `shadow_eligible` only after every static detector, target, artifact,'
+  require_line docs/extending.md '6. Render and stage the mod, then run the local gates. Run the shadow census'
+  require_line docs/extending.md '7. To leave shadow mode or demote a server, remove the setting or change the'
+  require_line docs/runbooks/slow-query-investigation.md '   **Shadow promotion procedure:**'
+  require_line docs/runbooks/slow-query-investigation.md '   1. Set shadow mode, STMT trace, Plex GUID-LIKE, Plex On-Deck, and Emby'
+  require_line docs/runbooks/slow-query-investigation.md '   2. Require one `rewrite_shadow_mode state=on` announcement. Collect'
+  require_line docs/runbooks/slow-query-investigation.md '   4. Promote only after the census and live RAW-prepare matcher checks pass.'
+}
+check_shadow_mode_contract
 require_line docker-library/Dockerfile 'ENTRYPOINT []'
 require_line docker-library/Dockerfile 'CMD ["/bin/sh"]'
 require_project_copies_after \

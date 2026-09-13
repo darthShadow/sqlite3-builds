@@ -73,6 +73,42 @@ if grep -rEn '(^|[^A-Za-z0-9_])(PLEX_POOL_PATCH_|SQLITE3_LSIO_MOD_|TMPDIR|PUID|P
   echo "FATAL: mod runtime contains forbidden custom env-var surface" >&2
   exit 1
 fi
+check_shadow_control_set() {
+  local root shadow_controls
+  root="$1"
+  # grep exits 1 for "no lines selected", which is an empty set; 2 or more is a search error.
+  shadow_controls="$( { grep -rIhv '^[[:space:]]*#' "$root" || [ $? -eq 1 ]; } |
+    { grep -oE 'SQLITE3_[A-Z0-9_]+' || [ $? -eq 1 ]; } | sort -u)" || {
+    printf 'FATAL: shadow control search failed under %s\n' "$root" >&2
+    return 1
+  }
+  [ "$shadow_controls" = 'SQLITE3_DISABLE_SHADOW_MODE' ] || {
+    printf 'FATAL: mod runtime shadow control set mismatch: expected=[SQLITE3_DISABLE_SHADOW_MODE] actual=[%s]\n' "$shadow_controls" >&2
+    return 1
+  }
+}
+
+check_shadow_control_set lsio-mods
+
+for injected in SQLITE3_DISABLE_SHADOW SQLITE3_LSIO_MOD_SHADOW SQLITE3_DISABLE_SHADOW_MODE_EXTRA; do
+  injected_root="$(mktemp -d "${TMPDIR:-/tmp}/cont-init-env-negative.XXXXXX")"
+  cp -R lsio-mods "$injected_root/lsio-mods"
+  printf '\n# %s\n' "$injected" >> "$injected_root/lsio-mods/shared/cont-init-fragments/selector.sh"
+  check_shadow_control_set "$injected_root/lsio-mods" || {
+    printf 'FATAL: comment-only shadow control changed the executable control set: %s\n' "$injected" >&2
+    exit 1
+  }
+  printf '%s=0\n' "$injected" >> "$injected_root/lsio-mods/shared/cont-init-fragments/selector.sh"
+  if check_shadow_control_set "$injected_root/lsio-mods" >"$injected_root/out" 2>"$injected_root/err"; then
+    printf 'FATAL: planted shadow control escaped set-equality gate: %s\n' "$injected" >&2
+    exit 1
+  fi
+  grep -Fq 'mod runtime shadow control set mismatch' "$injected_root/err" || {
+    printf 'FATAL: planted shadow control failed for the wrong reason: %s\n' "$injected" >&2
+    exit 1
+  }
+  rm -rf "$injected_root"
+done
 grep -Fq 'require_all_or_warn awk chmod chown cp grep mkdir mktemp mv rm sed sha256sum stat tr uname' lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-preflight/run
 grep -Fq 'require_all_or_warn awk chmod chown cp grep mkdir mktemp mv rm sed sha256sum stat tr uname' lsio-mods/emby/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-preflight/run
 grep -Fq 'require_all_or_warn awk chmod chown cp dd grep mktemp mv od printf rm sha256sum stat tr uname' lsio-mods/plex/root-fs/etc/s6-overlay/s6-rc.d/init-mod-sqlite3-plexpatch/run

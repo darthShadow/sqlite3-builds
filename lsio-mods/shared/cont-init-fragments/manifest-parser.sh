@@ -22,6 +22,10 @@ manifest_parser_valid_sha256() {
   [[ "$1" =~ ^[[:xdigit:]]{64}$ ]]
 }
 
+manifest_parser_valid_source_id() {
+  [[ "$1" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [0-9a-f]{64}$ ]]
+}
+
 manifest_parser_valid_hex_context() {
   [[ "$1" =~ ^[[:xdigit:]]{32}$ ]]
 }
@@ -71,17 +75,9 @@ manifest_parser_valid_mod() {
 }
 
 manifest_parser_valid_compat_group() {
-  local mod compat_group valid_pairs valid_pair
-  mod="$1"
+  local compat_group
   compat_group="$2"
-  valid_pairs="plex|icu69 emby|generic"
-  if [ "${MANIFEST_PARSER_ENABLE_FIXTURE_COMPAT_GROUPS:-0}" = "1" ]; then
-    valid_pairs="${valid_pairs} emby|generic2"
-  fi
-  for valid_pair in $valid_pairs; do
-    [ "$valid_pair" = "${mod}|${compat_group}" ] && return 0
-  done
-  return 1
+  [[ "$compat_group" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
 }
 
 manifest_parser_valid_detect_role() {
@@ -177,7 +173,7 @@ manifest_parser_selected_artifact_row() {
     [ "$kind" = "artifact" ] || continue
 
     IFS='|' read -r -a fields <<< "$line"
-    [ "${#fields[@]}" -eq 9 ] || continue
+    [ "${#fields[@]}" -eq 10 ] || continue
 
     row_mod="${fields[2]}"
     row_server="${fields[3]}"
@@ -190,6 +186,63 @@ manifest_parser_selected_artifact_row() {
     return 0
   done < "$manifest"
 
+  return 1
+}
+
+manifest_parser_selected_artifact_status() {
+  local mod arch manifest server_id
+  mod="$1"
+  arch="$2"
+  manifest="$3"
+  server_id="$4"
+  [ -n "$manifest" ] && [ -f "$manifest" ] || return 1
+
+  local -a fields
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*) continue ;;
+    esac
+    IFS='|' read -r -a fields <<< "$line"
+    [ "${#fields[@]}" -eq 10 ] || continue
+    [ "${fields[0]}" = "artifact" ] || continue
+    [ "${fields[1]}" = "2" ] || continue
+    [ "${fields[2]}" = "$mod" ] || continue
+    [ "${fields[3]}" = "$server_id" ] || continue
+    [ "${fields[4]}" = "$arch" ] || continue
+    printf '%s\n' "${fields[9]}"
+    return 0
+  done < "$manifest"
+  return 1
+}
+
+manifest_parser_selected_source_id_row() {
+  local mod arch manifest server_id
+  mod="$1"
+  arch="$2"
+  manifest="$3"
+  server_id="$4"
+  [ "$mod" = "plex" ] || return 1
+  [ -n "$manifest" ] && [ -f "$manifest" ] || return 1
+
+  local -a fields
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      ""|\#*) continue ;;
+    esac
+    IFS='|' read -r -a fields <<< "$line"
+    [ "${#fields[@]}" -eq 7 ] || continue
+    [ "${fields[0]}" = "source-id" ] || continue
+    [ "${fields[1]}" = "1" ] || continue
+    [ "${fields[2]}" = "plex" ] || continue
+    [ "${fields[3]}" = "$server_id" ] || continue
+    [ "${fields[4]}" = "$arch" ] || continue
+    printf '%s|%s\n' "${fields[5]}" "${fields[6]}"
+    return 0
+  done < "$manifest"
   return 1
 }
 
@@ -430,7 +483,7 @@ validate_baked_pins_schema() {
 
   local -a fields artifacts pool_sites tuples
   local line line_no kind field_count expected_count row_key
-  local meta_count version key_name value_name
+  local meta_count version key_name value_name support_status source_id_old source_id_new canonical_source_id_new
   local mod server_id arch role file_path sha compat_group relpath target_path
   local image_ref image_digest binary_path label offset write_seek original_hex patched_hex
   local unsupported_reason tuple artifact_key unsupported_key full_path actual_sha
@@ -445,12 +498,14 @@ validate_baked_pins_schema() {
   local -A detect_sha
   local -A detect_path
   local -A artifact_count
+  local -A artifact_tuple_count
   local -A unsupported_count
   local -A tuple_compat_group
   local -A pre_target_count
   local -A pre_icu_count
   local -A pool_site_count
   local -A canonical_sets
+  local -A source_id_count
 
   artifacts=()
   pool_sites=()
@@ -492,7 +547,8 @@ validate_baked_pins_schema() {
     case "$kind" in
       meta) expected_count=6 ;;
       detect) expected_count=8 ;;
-      artifact) expected_count=9 ;;
+      artifact) expected_count=10 ;;
+      source-id) expected_count=7 ;;
       pre) expected_count=10 ;;
       pool-site) expected_count=11 ;;
       unsupported) expected_count=7 ;;
@@ -528,7 +584,11 @@ validate_baked_pins_schema() {
         version="${fields[1]}"
         key_name="${fields[2]}"
         value_name="${fields[4]}"
-        if [ "$version" != "3" ] || [ "$key_name" != "release_tag" ] || [ "$value_name" != "generated_at" ]; then
+        if [ "$version" = "3" ]; then
+          manifest_parser_reject "legacy-schema-v3-meta" "line=${line_no}"
+          return 1
+        fi
+        if [ "$version" != "4" ] || [ "$key_name" != "release_tag" ] || [ "$value_name" != "generated_at" ]; then
           manifest_parser_reject "missing-meta-row" "line=${line_no}"
           return 1
         fi
@@ -580,10 +640,18 @@ validate_baked_pins_schema() {
         relpath="${fields[6]}"
         target_path="${fields[7]}"
         sha="${fields[8]}"
-        if [ "$version" != "1" ] || ! manifest_parser_valid_mod "$mod" || ! manifest_parser_valid_arch "$arch" || ! manifest_parser_valid_compat_group "$mod" "$compat_group"; then
-          manifest_parser_reject "invalid-field" "line=${line_no}"
+        support_status="${fields[9]}"
+        if [ "$version" != "2" ] || ! manifest_parser_valid_mod "$mod" || ! manifest_parser_valid_arch "$arch" || ! manifest_parser_valid_compat_group "$mod" "$compat_group"; then
+          manifest_parser_reject "invalid-artifact" "line=${line_no}"
           return 1
         fi
+        case "$support_status" in
+          supported|shadow_eligible) ;;
+          *)
+            manifest_parser_reject "invalid-artifact" "line=${line_no}"
+            return 1
+            ;;
+        esac
         if ! manifest_parser_valid_sha256 "$sha"; then
           manifest_parser_reject "invalid-sha" "line=${line_no}"
           return 1
@@ -619,7 +687,35 @@ validate_baked_pins_schema() {
         fi
         tuple_compat_group[$tuple]="$compat_group"
         artifact_count[$row_key]=$((${artifact_count[$row_key]:-0} + 1))
+        artifact_tuple_count[$tuple]=$((${artifact_tuple_count[$tuple]:-0} + 1))
         artifacts+=("${mod}|${server_id}|${arch}|${compat_group}|${relpath}|${target_path}|${sha}")
+        ;;
+
+      source-id)
+        version="${fields[1]}"
+        mod="${fields[2]}"
+        server_id="${fields[3]}"
+        arch="${fields[4]}"
+        source_id_old="${fields[5]}"
+        source_id_new="${fields[6]}"
+        if [ "$version" != "1" ] || [ "$mod" != "plex" ] || ! manifest_parser_valid_arch "$arch" ||
+          ! manifest_parser_valid_source_id "$source_id_old" || ! manifest_parser_valid_source_id "$source_id_new" ||
+          [ "$source_id_old" = "$source_id_new" ]; then
+          manifest_parser_reject "invalid-source-id" "line=${line_no}"
+          return 1
+        fi
+        row_key="source-id|${mod}|${server_id}|${arch}"
+        if [ -n "${seen_row_keys[$row_key]:-}" ]; then
+          manifest_parser_reject "duplicate-row-key" "line=${line_no}"
+          return 1
+        fi
+        seen_row_keys[$row_key]=1
+        source_id_count["${mod}|${server_id}|${arch}"]=$((${source_id_count["${mod}|${server_id}|${arch}"]:-0} + 1))
+        if [ -n "${canonical_source_id_new:-}" ] && [ "$canonical_source_id_new" != "$source_id_new" ]; then
+          manifest_parser_reject "source-id-new-mismatch" "line=${line_no}"
+          return 1
+        fi
+        canonical_source_id_new="$source_id_new"
         ;;
 
       pre)
@@ -849,6 +945,18 @@ validate_baked_pins_schema() {
         manifest_parser_reject "missing-artifact-row" "server_id=${server_id} arch=${arch}"
         return 1
       fi
+    fi
+    if [ "$mod" = "plex" ] && [ "${artifact_count[$artifact_key]:-0}" -eq 1 ] &&
+      [ "${source_id_count["plex|${server_id}|${arch}"]:-0}" -ne 1 ]; then
+      manifest_parser_reject "missing-source-id" "server_id=${server_id} arch=${arch}"
+      return 1
+    fi
+  done
+
+  for row_key in "${!source_id_count[@]}"; do
+    if [ "${artifact_tuple_count[$row_key]:-0}" -ne 1 ]; then
+      manifest_parser_reject "missing-source-id" "tuple=${row_key}"
+      return 1
     fi
   done
 

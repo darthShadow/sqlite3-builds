@@ -61,34 +61,15 @@ if [ -z "$scanner_detector_path" ] || [ -z "$scanner_sha" ]; then
 fi
 pms_site_rows="$(selected_pool_site_rows "plex" "$selected_arch" "$baked_pins" "$server_id" "$pms_detector_path")" || { log_warn "mod=plex phase=${phase_name} event=missing-pool-row binary=pms"; exit 0; }
 scanner_site_rows="$(selected_pool_site_rows "plex" "$selected_arch" "$baked_pins" "$server_id" "$scanner_detector_path")" || { log_warn "mod=plex phase=${phase_name} event=missing-pool-row binary=scanner"; exit 0; }
-compat_groups="/opt/sqlite3-lsio-mod/pins/library-compat-groups.tsv"
-versions_env="/opt/sqlite3-lsio-mod/pins/versions.env"
-source_id_old="$(awk -F '\t' '
-  NR == 1 {
-    for (i = 1; i <= NF; i++) if ($i == "sqlite_source_id_guard") guard_col = i
-    next
-  }
-  $2 == "plex" { source_id = $guard_col; plex_rows++ }
-  END {
-    if (guard_col > 0 && plex_rows == 1 && length(source_id) == 84) print source_id
-    else exit 1
-  }
-' "$compat_groups")" || { log_warn "mod=plex phase=${phase_name} event=missing-source-id-guard"; exit 0; }
-source_id_new_encoded="$(awk -F= '
-  $1 == "SQLITE_SOURCE_ID" {
-    value = substr($0, index($0, "=") + 1)
-    count++
-  }
-  END {
-    if (count == 1 && value != "") print value
-    else exit 1
-  }
-' "$versions_env" 2>/dev/null)" || { log_warn "mod=plex phase=${phase_name} event=missing-source-id-pin"; exit 0; }
-if [[ ! "$source_id_new_encoded" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}%20[0-9]{2}:[0-9]{2}:[0-9]{2}%20[0-9a-f]{64}$ ]]; then
-  log_warn "mod=plex phase=${phase_name} event=invalid-source-id-pin"
+source_id_row="$(selected_source_id_row "plex" "$selected_arch" "$baked_pins" "$server_id")" || {
+  log_warn "mod=plex phase=${phase_name} event=missing-source-id-row arch=${selected_arch} server_id=${server_id}"
+  exit 0
+}
+IFS='|' read -r source_id_old source_id_new <<< "$source_id_row"
+if [ "${#source_id_old}" -ne 84 ] || [ "${#source_id_new}" -ne 84 ] || [ "$source_id_old" = "$source_id_new" ]; then
+  log_warn "mod=plex phase=${phase_name} event=invalid-source-id-row arch=${selected_arch} server_id=${server_id}"
   exit 0
 fi
-source_id_new="${source_id_new_encoded//%20/ }"
 pms_sites=()
 while IFS= read -r site_row || [ -n "$site_row" ]; do
   [ -n "$site_row" ] || continue

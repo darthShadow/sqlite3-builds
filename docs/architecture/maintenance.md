@@ -204,7 +204,7 @@ fail to run. This is a deliberate trade to avoid aborting maintenance on a
 genuine engine failure. The gate therefore catches corruption that the checker
 successfully returns in a framed, no-`ok` payload as a hard finding; it does not
 prove that the source is corruption-free when the checker fails. The configured
-`PLEX_BINARY` is source-id-gated to the patched SQLite 3.53.3 engine that can
+`PLEX_BINARY` is source-id-gated to the patched SQLite 3.53.4 engine that can
 emit these xIntegrity results. The bundled SQLite 3.39.4 mentioned by the
 optimize-mask compatibility note is not the configured maintenance checker.
 
@@ -213,7 +213,7 @@ The rebuild runs under `PLEX_BINARY` (`Plex SQLite`) with
 to a same-directory staged `<db>.new` file. The staged file must pass page-size
 and auto-vacuum checks, then pass the exhaustive source-vs-staged per-table
 row-count sweep. The staged pre-rebuild whole-DB `integrity_check` is
-intentionally absent because the patched 3.53.3 engine sees pre-rebuild FTS
+intentionally absent because the patched 3.53.4 engine sees pre-rebuild FTS
 drift. The remaining staged order is FTS rebuild, the staged FTS integrity gate,
 the per-database pre-swap hook, staged optimize SQL, the post-maintenance hook,
 the optional final pre-publication extension hook, the unconditional final

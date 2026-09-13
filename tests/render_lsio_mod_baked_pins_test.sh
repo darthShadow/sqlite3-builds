@@ -16,7 +16,6 @@ export RENDER_LSIO_MOD_RUNTIME_BASELINES="${fixture_inputs}/runtime-baselines.ts
 export RENDER_LSIO_MOD_POOL_SITES="${fixture_inputs}/plex-patch-pool-sites.tsv"
 export RENDER_LSIO_MOD_POOL_REVIEWS="${fixture_inputs}/plex-pool-patch-reviews.tsv"
 export RENDER_LSIO_MOD_VERSIONS_ENV="${fixture_inputs}/versions.env"
-export MANIFEST_PARSER_ENABLE_FIXTURE_COMPAT_GROUPS=1
 
 fail() {
   echo "FATAL: $*" >&2
@@ -86,6 +85,16 @@ expect_failure() {
   grep -Fq -- "$expected" "$tmp/${name}.err" || {
     fail "$name error mismatch: expected [$expected], stderr=[$(cat "$tmp/${name}.err")]"
   }
+}
+
+expect_render_failure_no_output() {
+  local name expected output
+  name="$1"
+  expected="$2"
+  output="$3"
+  shift 3
+  expect_failure "$name" "$expected" "$@"
+  [ ! -e "$output" ] || fail "$name left an output manifest: $output"
 }
 
 write_artifact() {
@@ -261,11 +270,12 @@ bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
   --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
   --output "$plex_manifest"
 
-assert_contains "$plex_manifest" '# baked-pins schema=3'
-assert_contains "$plex_manifest" 'meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z'
-assert_count "$plex_manifest" '^meta[|]3[|]' 1
+assert_contains "$plex_manifest" '# baked-pins schema=4'
+assert_contains "$plex_manifest" 'meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z'
+assert_count "$plex_manifest" '^meta[|]4[|]' 1
 assert_count "$plex_manifest" '^detect[|]1[|]plex[|]plex-fixture[|]' 15
-assert_count "$plex_manifest" '^artifact[|]1[|]plex[|]plex-fixture[|]' 3
+assert_count "$plex_manifest" '^artifact[|]2[|]plex[|]plex-fixture[|]' 3
+assert_count "$plex_manifest" '^source-id[|]1[|]plex[|]plex-fixture[|]' 3
 assert_count "$plex_manifest" '^pre[|]2[|]plex[|]plex-fixture[|].*[|]plex_icu_linked:' 9
 assert_count "$plex_manifest" '^pool-site[|]1[|]plex[|]plex-fixture[|]' 6
 assert_count "$fixture_runtime_baselines" 'plex_pms:source-id-patched' 0
@@ -273,9 +283,12 @@ assert_contains "$plex_manifest" "detect|1|plex|plex-fixture|linux-x86_64-v2|ple
 assert_contains "$plex_manifest" "detect|1|plex|plex-fixture|linux-x86_64-v2|plex_pms:source-id-patched|/usr/lib/plexmediaserver/Plex Media Server|$plex_pms_v2_expected_sha"
 assert_contains "$plex_manifest" "detect|1|plex|plex-fixture|linux-x86_64-v3|plex_pms:source-id-patched|/usr/lib/plexmediaserver/Plex Media Server|$plex_pms_v3_expected_sha"
 assert_contains "$plex_manifest" "detect|1|plex|plex-fixture|linux-arm64|plex_pms:source-id-patched|/usr/lib/plexmediaserver/Plex Media Server|$plex_pms_arm_expected_sha"
-assert_contains "$plex_manifest" "artifact|1|plex|plex-fixture|linux-x86_64-v2|icu69|artifacts/linux-x86_64-v2/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_v2_sha"
-assert_contains "$plex_manifest" "artifact|1|plex|plex-fixture|linux-x86_64-v3|icu69|artifacts/linux-x86_64-v3/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_v3_sha"
-assert_contains "$plex_manifest" "artifact|1|plex|plex-fixture|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_arm_sha"
+assert_contains "$plex_manifest" "artifact|2|plex|plex-fixture|linux-x86_64-v2|icu69|artifacts/linux-x86_64-v2/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_v2_sha|supported"
+assert_contains "$plex_manifest" "artifact|2|plex|plex-fixture|linux-x86_64-v3|icu69|artifacts/linux-x86_64-v3/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_v3_sha|supported"
+assert_contains "$plex_manifest" "artifact|2|plex|plex-fixture|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_arm_sha|supported"
+assert_contains "$plex_manifest" "source-id|1|plex|plex-fixture|linux-x86_64-v2|$plex_source_id_old|$plex_source_id_new"
+assert_contains "$plex_manifest" "source-id|1|plex|plex-fixture|linux-x86_64-v3|$plex_source_id_old|$plex_source_id_new"
+assert_contains "$plex_manifest" "source-id|1|plex|plex-fixture|linux-arm64|$plex_source_id_old|$plex_source_id_new"
 assert_contains "$plex_manifest" 'pre|2|plex|plex-fixture|linux-arm64|target_sqlite|lscr.io/linuxserver/plex:fixture|sha256:fixture-digest|/usr/lib/plexmediaserver/lib/libsqlite3.so|5234567890abcdef5234567890abcdef5234567890abcdef5234567890abcdef'
 assert_contains "$plex_manifest" 'pre|2|plex|plex-fixture|linux-x86_64-v2|plex_icu_linked:libicuucplex.so.69|lscr.io/linuxserver/plex:fixture|-|/usr/lib/plexmediaserver/lib/libicuucplex.so.69|6666666666666666666666666666666666666666666666666666666666666666'
 assert_contains "$plex_manifest" 'pool-site|1|plex|plex-fixture|linux-x86_64-v2|/usr/lib/plexmediaserver/Plex Media Server|pms-small-pool|10|11|be140000004c89ff41b800000000506a|be100000004c89ff41b800000000506a'
@@ -283,6 +296,175 @@ assert_contains "$plex_manifest" 'pool-site|1|plex|plex-fixture|linux-arm64|/usr
 assert_not_regex "$plex_manifest" '^(version[|]2[|]|current[|]|pre[|]1[|]|pool-pre[|]|managed_window[|])'
 assert_not_regex "$plex_manifest" '[|]runtime[|]'
 assert_valid_manifest "$plex_manifest" "plex-render"
+
+for separator_name in tab vertical-tab; do
+  invalid_source_support="$tmp/runtime-support-source-id-${separator_name}.tsv"
+  awk 'BEGIN { FS=OFS="\t"; separator = separator_name == "tab" ? "\t" : sprintf("%c", 11) }
+    $1=="plex" && $2=="plex-fixture" {
+      sub(/ /, separator, $8)
+    }
+    { print }
+  ' separator_name="$separator_name" "$fixture_inputs/runtime-support.tsv" >"$invalid_source_support"
+  invalid_source_output="$tmp/source-id-${separator_name}-output.txt"
+  RENDER_LSIO_MOD_RUNTIME_SUPPORT="$invalid_source_support" \
+    expect_render_failure_no_output "source-id-${separator_name}-separator" \
+      'active Plex runtime support row needs an 84-byte bundled SQLite source id' \
+      "$invalid_source_output" \
+      bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+      --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" \
+      --pre-fragment "$pre_fragment" "${plex_pms_arm_args[@]}" \
+      --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+      --output "$invalid_source_output"
+done
+
+inactive_emby_support="$tmp/runtime-support-no-active-emby.tsv"
+awk 'BEGIN { FS=OFS="\t" } $1=="emby" { $5="unsupported" } { print }' \
+  "$fixture_inputs/runtime-support.tsv" >"$inactive_emby_support"
+inactive_emby_output="$tmp/no-active-emby-output.txt"
+RENDER_LSIO_MOD_RUNTIME_SUPPORT="$inactive_emby_support" \
+  expect_render_failure_no_output no-active-emby \
+    'no active runtime rows in supported/shadow_eligible window for mod: emby' \
+    "$inactive_emby_output" \
+    bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+    --mod emby "${render_common_args[@]}" --sha256sums "$sha256sums" \
+    --pre-fragment "$pre_fragment" "${emby_artifact_args[@]}" \
+    --output "$inactive_emby_output"
+
+shadow_support="$tmp/runtime-support-shadow.tsv"
+awk 'BEGIN { FS=OFS="\t" } $1=="plex" && $2=="plex-fixture" { $5="shadow_eligible" } { print }' \
+  "$fixture_inputs/runtime-support.tsv" >"$shadow_support"
+orig_runtime_support="$RENDER_LSIO_MOD_RUNTIME_SUPPORT"
+RENDER_LSIO_MOD_RUNTIME_SUPPORT="$shadow_support"
+shadow_plex_manifest="$tmp/baked-pins-plex-shadow.txt"
+bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex \
+  "${render_common_args[@]}" \
+  --sha256sums "$sha256sums" \
+  --pre-fragment "$pre_fragment" \
+  "${plex_pms_all_args[@]}" \
+  --artifact "linux-x86_64-v2:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-x86_64-v2.so:$plex_v2:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --artifact "linux-x86_64-v3:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-x86_64-v3.so:$plex_v3:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$shadow_plex_manifest"
+assert_count "$shadow_plex_manifest" '^artifact[|]2[|]plex[|]plex-fixture[|].*[|]shadow_eligible$' 3
+assert_count "$shadow_plex_manifest" '^source-id[|]1[|]plex[|]plex-fixture[|]' 3
+assert_valid_manifest "$shadow_plex_manifest" "plex-shadow-render"
+RENDER_LSIO_MOD_RUNTIME_SUPPORT="$orig_runtime_support"
+
+zero_old_pms="$tmp/plex-pms/linux-arm64/zero-old"
+write_plex_pms_fixture "$zero_old_pms" 'PMS-ZERO--' "$arm_pool_pre" ''
+zero_old_sha="$(sha256_of "$zero_old_pms")"
+zero_old_baselines="$tmp/runtime-baselines-zero-old.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="detect" && $2=="plex" && $3=="plex-fixture" && $4=="linux-arm64" && $5=="plex_pms:pristine" { $12=sha }
+  { print }
+' sha="$zero_old_sha" "$fixture_runtime_baselines" >"$zero_old_baselines"
+zero_old_pool_sites="$tmp/pool-sites-zero-old.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="plex-fixture" && $2=="linux-arm64" && $3=="/usr/lib/plexmediaserver/Plex Media Server" { $4=sha }
+  { print }
+' sha="$zero_old_sha" "$fixture_pool_sites" >"$zero_old_pool_sites"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$zero_old_baselines"
+RENDER_LSIO_MOD_POOL_SITES="$zero_old_pool_sites"
+zero_old_output="$tmp/zero-old-output.txt"
+expect_render_failure_no_output zero-old-source-id 'Plex pristine PMS OLD source-id match count' "$zero_old_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  --plex-pms-pristine "plex-fixture:linux-arm64:$zero_old_pms" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$zero_old_output"
+
+twice_old_pms="$tmp/plex-pms/linux-arm64/twice-old"
+write_plex_pms_fixture "$twice_old_pms" 'PMS-TWICE-' "$arm_pool_pre" "$plex_source_id_old$plex_source_id_old"
+twice_old_sha="$(sha256_of "$twice_old_pms")"
+twice_old_baselines="$tmp/runtime-baselines-twice-old.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="detect" && $2=="plex" && $3=="plex-fixture" && $4=="linux-arm64" && $5=="plex_pms:pristine" { $12=sha }
+  { print }
+' sha="$twice_old_sha" "$fixture_runtime_baselines" >"$twice_old_baselines"
+twice_old_pool_sites="$tmp/pool-sites-twice-old.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="plex-fixture" && $2=="linux-arm64" && $3=="/usr/lib/plexmediaserver/Plex Media Server" { $4=sha }
+  { print }
+' sha="$twice_old_sha" "$fixture_pool_sites" >"$twice_old_pool_sites"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$twice_old_baselines"
+RENDER_LSIO_MOD_POOL_SITES="$twice_old_pool_sites"
+twice_old_output="$tmp/twice-old-output.txt"
+expect_render_failure_no_output twice-old-source-id 'Plex pristine PMS OLD source-id match count' "$twice_old_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  --plex-pms-pristine "plex-fixture:linux-arm64:$twice_old_pms" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$twice_old_output"
+
+other_old='2000-01-01 00:00:00 0000000000000000000000000000000000000000000000000000000000000000'
+divergent_old_pms="$tmp/plex-pms/linux-arm64/divergent-old"
+write_plex_pms_fixture "$divergent_old_pms" 'PMS-DIFF--' "$arm_pool_pre" "$other_old"
+divergent_old_sha="$(sha256_of "$divergent_old_pms")"
+divergent_old_baselines="$tmp/runtime-baselines-divergent-old.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="detect" && $2=="plex" && $3=="plex-fixture" && $4=="linux-arm64" && $5=="plex_pms:pristine" { $12=sha }
+  { print }
+' sha="$divergent_old_sha" "$fixture_runtime_baselines" >"$divergent_old_baselines"
+divergent_old_pool_sites="$tmp/pool-sites-divergent-old.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="plex-fixture" && $2=="linux-arm64" && $3=="/usr/lib/plexmediaserver/Plex Media Server" { $4=sha }
+  { print }
+' sha="$divergent_old_sha" "$fixture_pool_sites" >"$divergent_old_pool_sites"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$divergent_old_baselines"
+RENDER_LSIO_MOD_POOL_SITES="$divergent_old_pool_sites"
+divergent_old_output="$tmp/divergent-old-output.txt"
+expect_render_failure_no_output per-arch-old-divergence 'Plex pristine PMS OLD source-id match count' "$divergent_old_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  "${plex_pms_x86_args[@]}" \
+  --plex-pms-pristine "plex-fixture:linux-arm64:$divergent_old_pms" \
+  --artifact "linux-x86_64-v2:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-x86_64-v2.so:$plex_v2:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --artifact "linux-x86_64-v3:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-x86_64-v3.so:$plex_v3:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$divergent_old_output"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$fixture_runtime_baselines"
+RENDER_LSIO_MOD_POOL_SITES="$fixture_pool_sites"
+
+icu_mismatch_baselines="$tmp/runtime-baselines-icu-mismatch.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  $1=="icu-runtime" && $3=="plex-fixture" && $4=="linux-arm64" && $11=="libicuucplex.so.69" { $12="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }
+  { print }
+' "$fixture_runtime_baselines" >"$icu_mismatch_baselines"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$icu_mismatch_baselines"
+icu_mismatch_output="$tmp/icu-mismatch-output.txt"
+expect_render_failure_no_output icu-version-mismatch 'version ICU runtime baseline mismatch' "$icu_mismatch_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  "${plex_pms_arm_args[@]}" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$icu_mismatch_output"
+
+icu_missing_baselines="$tmp/runtime-baselines-icu-missing.tsv"
+awk 'BEGIN { FS=OFS="\t" }
+  !($1=="icu-runtime" && $3=="plex-fixture" && $4=="linux-arm64" && $11=="libicuucplex.so.69") { print }
+' "$fixture_runtime_baselines" >"$icu_missing_baselines"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$icu_missing_baselines"
+icu_missing_output="$tmp/icu-missing-output.txt"
+expect_render_failure_no_output icu-exact-one-missing 'exactly one version ICU runtime baseline' "$icu_missing_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  "${plex_pms_arm_args[@]}" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$icu_missing_output"
+
+icu_duplicate_baselines="$tmp/runtime-baselines-icu-duplicate.tsv"
+awk 'BEGIN { FS=OFS="\t" } { print } $1=="icu-runtime" && $3=="plex-fixture" && $4=="linux-arm64" && $11=="libicuucplex.so.69" { print }' \
+  "$fixture_runtime_baselines" >"$icu_duplicate_baselines"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$icu_duplicate_baselines"
+icu_duplicate_output="$tmp/icu-duplicate-output.txt"
+expect_render_failure_no_output icu-exact-one-duplicate 'duplicate icu-runtime tuple' "$icu_duplicate_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  "${plex_pms_arm_args[@]}" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$icu_duplicate_output"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$fixture_runtime_baselines"
 
 hidden_pool_baselines_manifest="$tmp/baked-pins-hidden-pool-baselines.txt"
 bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
@@ -311,7 +493,7 @@ bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
   --artifact "linux-x86_64-v3:icu69:ignored-plex-v3.so:$plex_v3:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
   --artifact "linux-arm64:icu69:ignored-plex-arm.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
   --output "$prefixed_manifest"
-assert_contains "$prefixed_manifest" "artifact|1|plex|plex-fixture|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_arm_sha"
+assert_contains "$prefixed_manifest" "artifact|2|plex|plex-fixture|linux-arm64|icu69|artifacts/linux-arm64/icu69/libsqlite3.so|/usr/lib/plexmediaserver/lib/libsqlite3.so|$plex_arm_sha|supported"
 assert_valid_manifest "$prefixed_manifest" "plex-prefixed-stem-render"
 RENDER_LSIO_MOD_COMPAT_GROUPS="$orig_compat_groups"
 
@@ -342,18 +524,64 @@ bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
   "${emby_artifact_args[@]}" \
   --output "$emby_manifest"
 
-assert_contains "$emby_manifest" '# baked-pins schema=3'
-assert_contains "$emby_manifest" 'meta|3|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z'
+assert_contains "$emby_manifest" '# baked-pins schema=4'
+assert_contains "$emby_manifest" 'meta|4|release_tag|2026.05.28-r1|generated_at|2026-05-28T00:00:00Z'
 assert_count "$emby_manifest" '^detect[|]1[|]emby[|]emby-fixture[|]' 6
-assert_count "$emby_manifest" '^artifact[|]1[|]emby[|]emby-fixture[|]' 3
+assert_count "$emby_manifest" '^artifact[|]2[|]emby[|]emby-fixture[|]' 3
 assert_count "$emby_manifest" '^pre[|]2[|]emby[|]emby-fixture[|]' 3
-assert_count "$emby_manifest" '^artifact[|]1[|]emby[|]emby-fixture-alt-target[|]' 3
-assert_count "$emby_manifest" '^artifact[|]1[|]emby[|]emby-fixture-generic2[|]' 3
-assert_contains "$emby_manifest" "artifact|1|emby|emby-fixture|linux-x86_64-v3|generic|artifacts/linux-x86_64-v3/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_v3_sha"
-assert_contains "$emby_manifest" "artifact|1|emby|emby-fixture-alt-target|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.50.0|$emby_arm_sha"
-assert_contains "$emby_manifest" "artifact|1|emby|emby-fixture-generic2|linux-arm64|generic2|artifacts/linux-arm64/generic2/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_generic2_arm_sha"
+assert_count "$emby_manifest" '^artifact[|]2[|]emby[|]emby-fixture-alt-target[|]' 3
+assert_count "$emby_manifest" '^artifact[|]2[|]emby[|]emby-fixture-generic2[|]' 3
+assert_count "$emby_manifest" '^source-id[|]' 0
+assert_contains "$emby_manifest" "artifact|2|emby|emby-fixture|linux-x86_64-v3|generic|artifacts/linux-x86_64-v3/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_v3_sha|supported"
+assert_contains "$emby_manifest" "artifact|2|emby|emby-fixture-alt-target|linux-arm64|generic|artifacts/linux-arm64/generic/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.50.0|$emby_arm_sha|shadow_eligible"
+assert_contains "$emby_manifest" "artifact|2|emby|emby-fixture-generic2|linux-arm64|generic2|artifacts/linux-arm64/generic2/libsqlite3.so|/app/emby/lib/libsqlite3.so.3.49.2|$emby_generic2_arm_sha|supported"
 assert_not_regex "$emby_manifest" '^(version[|]2[|]|current[|]|pre[|]1[|]|pool-pre[|]|managed_window[|]|pool-site[|])'
 assert_valid_manifest "$emby_manifest" "emby-render"
+
+pending_emby_support="$tmp/runtime-support-pending-emby.tsv"
+awk 'BEGIN { FS=OFS="\t" } $1=="emby" && $2=="emby-fixture" { $5="pending_pool_review" } { print }' \
+  "$fixture_inputs/runtime-support.tsv" >"$pending_emby_support"
+RENDER_LSIO_MOD_RUNTIME_SUPPORT="$pending_emby_support"
+pending_emby_manifest="$tmp/baked-pins-emby-pending.txt"
+bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod emby \
+  "${render_common_args[@]}" \
+  --sha256sums "$sha256sums" \
+  --pre-fragment "$pre_fragment" \
+  "${emby_artifact_args[@]}" \
+  --output "$pending_emby_manifest"
+assert_count "$pending_emby_manifest" '[|]emby-fixture[|]' 0
+assert_count "$pending_emby_manifest" '^artifact[|]2[|]emby[|]emby-fixture-alt-target[|].*[|]shadow_eligible$' 3
+assert_valid_manifest "$pending_emby_manifest" "emby-pending-render"
+
+pending_plex_support="$tmp/runtime-support-pending-plex.tsv"
+awk 'BEGIN { FS=OFS="\t" } { print } $1=="plex" && $2=="plex-fixture" { $2="plex-pending"; $5="pending_pool_review"; print }' \
+  "$fixture_inputs/runtime-support.tsv" >"$pending_plex_support"
+pending_plex_baselines="$tmp/runtime-baselines-pending-plex.tsv"
+awk 'BEGIN { FS=OFS="\t" } { print } $2=="plex" && $3=="plex-fixture" { $3="plex-pending"; print }' \
+  "$fixture_runtime_baselines" >"$pending_plex_baselines"
+pending_plex_pool_sites="$tmp/pool-sites-pending-plex.tsv"
+awk 'BEGIN { FS=OFS="\t" } { print } $1=="plex-fixture" { $1="plex-pending"; print }' \
+  "$fixture_pool_sites" >"$pending_plex_pool_sites"
+pending_plex_pool_reviews="$tmp/pool-reviews-pending-plex.tsv"
+awk 'BEGIN { FS=OFS="\t" } { print } $1=="plex-fixture" { $1="plex-pending"; print }' \
+  "$fixture_inputs/plex-pool-patch-reviews.tsv" >"$pending_plex_pool_reviews"
+RENDER_LSIO_MOD_RUNTIME_SUPPORT="$pending_plex_support"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$pending_plex_baselines"
+RENDER_LSIO_MOD_POOL_SITES="$pending_plex_pool_sites"
+pending_plex_original_pool_reviews="$RENDER_LSIO_MOD_POOL_REVIEWS"
+RENDER_LSIO_MOD_POOL_REVIEWS="$pending_plex_pool_reviews"
+pending_plex_output="$tmp/pending-plex-output.txt"
+expect_render_failure_no_output pending-plex-complete-evidence 'pending_pool_review has complete evidence' "$pending_plex_output" \
+  bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
+  --mod plex "${render_common_args[@]}" --sha256sums "$sha256sums" --pre-fragment "$pre_fragment" \
+  "${plex_pms_arm_args[@]}" \
+  --artifact "linux-arm64:icu69:sqlite-2026.05.28-r1-library-plex-icu69-linux-arm64.so:$plex_arm:/usr/lib/plexmediaserver/lib/libsqlite3.so" \
+  --output "$pending_plex_output"
+RENDER_LSIO_MOD_RUNTIME_SUPPORT="$orig_runtime_support"
+RENDER_LSIO_MOD_RUNTIME_BASELINES="$fixture_runtime_baselines"
+RENDER_LSIO_MOD_POOL_SITES="$fixture_pool_sites"
+RENDER_LSIO_MOD_POOL_REVIEWS="$pending_plex_original_pool_reviews"
 
 legacy_emby_sha256sums="$tmp/SHA256SUMS.legacy-emby"
 cat > "$legacy_emby_sha256sums" <<EOF_LEGACY_EMBY_SUMS
@@ -549,10 +777,10 @@ RENDER_LSIO_MOD_POOL_SITES="$orig_pool_sites"
 
 duplicate_support="$tmp/runtime-support-duplicate.tsv"
 cat "$fixture_inputs/runtime-support.tsv" > "$duplicate_support"
-printf '%s\n' 'plex	plex-fixture	lscr.io/linuxserver/plex:fixture	icu69	supported	fixture-review	duplicate fixture plex support row' >> "$duplicate_support"
+printf '%s\n' 'plex	plex-fixture	lscr.io/linuxserver/plex:fixture	icu69	supported	fixture-review	duplicate fixture plex support row	2022-09-29 15:55:41 a29f9949895322123f7c38fbe94c649a9d6e6c9cd0c3b41c96d694552f26b309' >> "$duplicate_support"
 orig_runtime_support="$RENDER_LSIO_MOD_RUNTIME_SUPPORT"
 RENDER_LSIO_MOD_RUNTIME_SUPPORT="$duplicate_support"
-expect_failure duplicate-server-id 'FATAL: duplicate supported server_id: plex-fixture' \
+expect_failure duplicate-server-id 'FATAL: duplicate active server_id: plex-fixture' \
   bash tools/lsio-mod/render-lsio-mod-baked-pins.sh \
   --mod plex \
   "${render_common_args[@]}" \

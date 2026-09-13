@@ -53,7 +53,7 @@ candidate index creation (`PREPARE_PLEX_INDEXES` /
 `PREPARE_DASHBOARD_INDEXES`) and `ANALYZE` operate only on the throwaway copy.
 
 For the supplied runtime-matching CLI, Plex On-Deck and taggings SQL are valid.
-That binary is the generic SQLite 3.53.3 build and has no ICU, so it cannot
+That binary is the generic SQLite 3.53.4 build and has no ICU, so it cannot
 parse `collate icu_root` and is invalid for `plex-guid-like`. The
 `plex-guid-like` family requires an ICU-enabled engine matching the deployed
 Plex library. It checks `ENABLE_ICU` and `icu_load_collation()` at runtime and

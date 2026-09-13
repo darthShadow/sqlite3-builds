@@ -1140,7 +1140,8 @@ static const char *const plex_controlled_env_gates[] = {
     "SQLITE3_DISABLE_PLEX_FTS_REWRITE",
     "SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE",
     "SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE",
-    "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE"
+    "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
+    "SQLITE3_DISABLE_SHADOW_MODE"
 };
 
 #define PLEX_ENV_UNSET(gate_name) \
@@ -1154,7 +1155,8 @@ static const char *const plex_controlled_env_gates[] = {
     PLEX_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"), \
     PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"), \
     PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE_SAMPLING"), \
-    PLEX_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL")
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 
 static const rsh_env_assignment plex_fts_default_env[] = {
     PLEX_NATIVE_ENV_COMMON,
@@ -1268,6 +1270,54 @@ static const rsh_env_assignment plex_ondeck_garbage_env[] = {
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_ONDECK_REWRITE", "false")
 };
 
+static const rsh_env_assignment plex_shadow_env[] = {
+    PLEX_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"),
+    PLEX_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"),
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"),
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"),
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE_SAMPLING"),
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_FTS_REWRITE", "0"),
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE", "0"),
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE", "0"),
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_ONDECK_REWRITE", "0"),
+    PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "0")
+};
+
+#define PLEX_SHADOW_CONTROL_ENV(shadow_assignment) \
+    PLEX_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE_SAMPLING"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_FTS_REWRITE", "0"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE", "0"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE", "0"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_ONDECK_REWRITE", "0"), \
+    shadow_assignment
+
+static const rsh_env_assignment plex_shadow_unset_control_env[] = {
+    PLEX_SHADOW_CONTROL_ENV(PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE"))
+};
+static const rsh_env_assignment plex_shadow_one_control_env[] = {
+    PLEX_SHADOW_CONTROL_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "1")
+    )
+};
+static const rsh_env_assignment plex_shadow_empty_control_env[] = {
+    PLEX_SHADOW_CONTROL_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "")
+    )
+};
+static const rsh_env_assignment plex_shadow_false_control_env[] = {
+    PLEX_SHADOW_CONTROL_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "false")
+    )
+};
+
+#undef PLEX_SHADOW_CONTROL_ENV
+
 #undef PLEX_NATIVE_ENV_COMMON
 #undef PLEX_ENV_SET
 #undef PLEX_ENV_UNSET
@@ -1312,6 +1362,10 @@ static const rsh_env_assignment plex_exec_fts_env[] = {
     {
         .name = "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
         .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
+        .value = {.state = RSH_ENV_UNSET}
     }
 };
 
@@ -1355,6 +1409,10 @@ static const rsh_env_assignment plex_exec_guid_like_env[] = {
     {
         .name = "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
         .value = {.state = RSH_ENV_VALUE, .value = "1"}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
+        .value = {.state = RSH_ENV_UNSET}
     }
 };
 
@@ -1397,6 +1455,10 @@ static const rsh_env_assignment plex_exec_tag_visible_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
         .value = {.state = RSH_ENV_UNSET}
     }
 };
@@ -1441,6 +1503,10 @@ static const rsh_env_assignment plex_exec_tag_suppressed_env[] = {
     {
         .name = "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
         .value = {.state = RSH_ENV_VALUE, .value = "1"}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
+        .value = {.state = RSH_ENV_UNSET}
     }
 };
 
@@ -1483,6 +1549,10 @@ static const rsh_env_assignment plex_exec_ondeck_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
         .value = {.state = RSH_ENV_UNSET}
     }
 };
@@ -1790,6 +1860,104 @@ static int rsh_custom_adapter_skip_log_assert(
     require_occurrences(
         "skip-log/rewrite-skipped", context->captured_stderr, needle, 1
     );
+    return SQLITE_OK;
+}
+
+typedef struct plex_shadow_case {
+    const char *label;
+    const char *sql;
+    const char *rewritten_sql;
+    const char *expected_sql;
+} plex_shadow_case;
+
+static const plex_shadow_case plex_shadow_fts_case;
+static const plex_shadow_case plex_shadow_guid_case;
+static const plex_shadow_case plex_shadow_tag_case;
+static const plex_shadow_case plex_shadow_ondeck_case;
+
+static char *make_shadow_log_sql_field(const char *prefix, const char *sql) {
+    size_t prefix_len = strlen(prefix);
+    size_t sql_len = strlen(sql);
+    char *field = (char *)malloc(prefix_len + sql_len * 2u + 3u);
+    char *out;
+    size_t i;
+
+    if (!field) failf("FATAL: shadow log field allocation failed");
+    memcpy(field, prefix, prefix_len);
+    out = field + prefix_len;
+    *out++ = '"';
+    for (i = 0; i < sql_len; i++) {
+        unsigned char ch = (unsigned char)sql[i];
+        if (ch == '"' || ch == '\\') {
+            *out++ = '\\';
+            *out++ = (char)ch;
+        } else if (ch == '\n') {
+            *out++ = '\\';
+            *out++ = 'n';
+        } else if (ch == '\r') {
+            *out++ = '\\';
+            *out++ = 'r';
+        } else if (ch == '\t') {
+            *out++ = '\\';
+            *out++ = 't';
+        } else {
+            *out++ = (char)ch;
+        }
+    }
+    *out++ = '"';
+    *out = 0;
+    return field;
+}
+
+static int rsh_custom_adapter_shadow_original(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    const plex_shadow_case *test_case = (const plex_shadow_case *)immutable_data;
+    sqlite3 *db = rsh_context_db(context, "candidate");
+
+    expect_saved_sql(
+        db, test_case->label, test_case->sql, -1, 2,
+        test_case->expected_sql
+    );
+    return SQLITE_OK;
+}
+
+static int rsh_custom_adapter_shadow_log_assert(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const plex_shadow_case *const cases[] = {
+        &plex_shadow_fts_case,
+        &plex_shadow_guid_case,
+        &plex_shadow_tag_case,
+        &plex_shadow_ondeck_case
+    };
+    static const char *const modes[] = {
+        "event=rewrite_shadowed target=plex mode=fts+tag_type",
+        "event=rewrite_shadowed target=plex mode=guid+like-null",
+        "event=rewrite_shadowed target=plex mode=taggings+membership",
+        "event=rewrite_shadowed target=plex mode=ondeck"
+    };
+    const char *log_text = context->captured_stderr;
+    size_t i;
+
+    (void)immutable_data;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *source_field = make_shadow_log_sql_field(
+            "source_sql=", cases[i]->sql
+        );
+        char *candidate_field = make_shadow_log_sql_field(
+            " sql=", cases[i]->rewritten_sql
+        );
+        require_occurrences(cases[i]->label, log_text, modes[i], 1);
+        require_same_line(cases[i]->label, log_text, modes[i], source_field);
+        require_same_line(cases[i]->label, log_text, modes[i], candidate_field);
+        free(source_field);
+        free(candidate_field);
+    }
+    require_occurrences("shadow/first-samples", log_text, "sample=first", 4);
+    require_absent("shadow/no-applied", log_text, "event=rewrite_applied");
     return SQLITE_OK;
 }
 
@@ -2361,6 +2529,21 @@ static int rsh_bind_first_int(
     }
 
 static const rsh_db_spec plex_candidate_db[] = {
+    {
+        .role = "candidate",
+        .relative_path = "com.plexapp.plugins.library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE
+    }
+};
+
+static const rsh_db_spec plex_shadow_fts_dbs[] = {
+    {
+        .role = "vendor",
+        .relative_path = "not-target.db",
+        .kind = RSH_DB_VENDOR,
+        .storage = RSH_DB_RELATIVE
+    },
     {
         .role = "candidate",
         .relative_path = "com.plexapp.plugins.library.db",
@@ -3688,6 +3871,135 @@ static const rsh_phase_spec plex_ondeck_phases[] = {
     }
 };
 
+static const plex_shadow_case plex_shadow_fts_case = {
+    "shadow/fts-original", MATCH_SQL_LEAN, MATCH_SQL_LEAN_REWRITTEN,
+    MATCH_SQL_LEAN
+};
+static const plex_shadow_case plex_shadow_guid_case = {
+    "shadow/guid-original", GUID_LIKE_SQL, GUID_LIKE_SQL_REWRITTEN,
+    GUID_LIKE_SQL
+};
+static const plex_shadow_case plex_shadow_tag_case = {
+    "shadow/tag-original", TAG_BROWSE_SQL, TAG_BROWSE_SQL_REWRITTEN,
+    TAG_BROWSE_SQL
+};
+static const plex_shadow_case plex_shadow_ondeck_case = {
+    "shadow/ondeck-original", ONDECK_SQL, ONDECK_SQL_REWRITTEN,
+    ONDECK_SQL
+};
+static const plex_shadow_case plex_shadow_control_fts_case = {
+    "shadow-control/fts-rewritten", MATCH_SQL_LEAN, MATCH_SQL_LEAN_REWRITTEN,
+    MATCH_SQL_LEAN_REWRITTEN
+};
+static const plex_shadow_case plex_shadow_control_guid_case = {
+    "shadow-control/guid-rewritten", GUID_LIKE_SQL, GUID_LIKE_SQL_REWRITTEN,
+    GUID_LIKE_SQL_REWRITTEN
+};
+static const plex_shadow_case plex_shadow_control_tag_case = {
+    "shadow-control/tag-rewritten", TAG_BROWSE_SQL, TAG_BROWSE_SQL_REWRITTEN,
+    TAG_BROWSE_SQL_REWRITTEN
+};
+static const plex_shadow_case plex_shadow_control_ondeck_case = {
+    "shadow-control/ondeck-rewritten", ONDECK_SQL, ONDECK_SQL_REWRITTEN,
+    ONDECK_SQL_REWRITTEN
+};
+
+#define PLEX_SHADOW_CASE(case_label, case_data) \
+    { \
+        .label = (case_label), \
+        .kind = RSH_CASE_CUSTOM, \
+        .build_mask = RSH_BUILD_PLEX_LINKED, \
+        .runtime_predicate = rsh_case_icu_available, \
+        .data.custom = { \
+            .kind = RSH_CUSTOM_IDENTITY, \
+            .assert_custom = rsh_custom_adapter_shadow_original, \
+            .immutable_data = &(case_data) \
+        } \
+    }
+
+static const rsh_case_spec plex_shadow_fts_cases[] = {
+    PLEX_SHADOW_CASE("shadow-fts", plex_shadow_fts_case)
+};
+static const rsh_case_spec plex_shadow_result_parity_cases[] = {
+    {
+        .label = "shadow-fts-result-parity",
+        .kind = RSH_CASE_CONTRACT_PARITY,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .runtime_predicate = rsh_case_icu_available,
+        .data.contract_parity = {
+            .vendor_role = "vendor",
+            .candidate_role = "candidate",
+            .vendor_sql = MATCH_SQL_LEAN,
+            .candidate_source_sql = MATCH_SQL_LEAN,
+            .expected_candidate_sql = MATCH_SQL_LEAN,
+            .prepare = PLEX_PREPARE_V2,
+            .shadow_expects_original_sql = 1,
+            .minimum_rows = 1
+        }
+    }
+};
+static const rsh_case_spec plex_shadow_guid_cases[] = {
+    PLEX_SHADOW_CASE("shadow-guid", plex_shadow_guid_case)
+};
+static const rsh_case_spec plex_shadow_tag_cases[] = {
+    PLEX_SHADOW_CASE("shadow-tag", plex_shadow_tag_case)
+};
+static const rsh_case_spec plex_shadow_ondeck_cases[] = {
+    PLEX_SHADOW_CASE("shadow-ondeck", plex_shadow_ondeck_case)
+};
+static const rsh_case_spec plex_shadow_control_fts_cases[] = {
+    PLEX_SHADOW_CASE("shadow-control-fts", plex_shadow_control_fts_case)
+};
+static const rsh_case_spec plex_shadow_control_guid_cases[] = {
+    PLEX_SHADOW_CASE("shadow-control-guid", plex_shadow_control_guid_case)
+};
+static const rsh_case_spec plex_shadow_control_tag_cases[] = {
+    PLEX_SHADOW_CASE("shadow-control-tag", plex_shadow_control_tag_case)
+};
+static const rsh_case_spec plex_shadow_control_ondeck_cases[] = {
+    PLEX_SHADOW_CASE("shadow-control-ondeck", plex_shadow_control_ondeck_case)
+};
+
+static const rsh_phase_spec plex_shadow_phases[] = {
+    {
+        "shadow-fts", plex_shadow_fts_dbs,
+        sizeof(plex_shadow_fts_dbs) / sizeof(plex_shadow_fts_dbs[0]),
+        plex_shadow_fts_cases,
+        sizeof(plex_shadow_fts_cases) / sizeof(plex_shadow_fts_cases[0])
+    },
+    {
+        "shadow-result-parity", plex_shadow_fts_dbs,
+        sizeof(plex_shadow_fts_dbs) / sizeof(plex_shadow_fts_dbs[0]),
+        plex_shadow_result_parity_cases,
+        sizeof(plex_shadow_result_parity_cases) /
+            sizeof(plex_shadow_result_parity_cases[0])
+    },
+    {"shadow-guid", plex_candidate_db, 1, plex_shadow_guid_cases, 1},
+    {"shadow-tag", plex_candidate_tag_index_db, 1, plex_shadow_tag_cases, 1},
+    {"shadow-ondeck", plex_candidate_ondeck_index_db, 1, plex_shadow_ondeck_cases, 1}
+};
+
+static const rsh_phase_spec plex_shadow_control_phases[] = {
+    {"shadow-control-fts", plex_candidate_db, 1, plex_shadow_control_fts_cases, 1},
+    {"shadow-control-guid", plex_candidate_db, 1, plex_shadow_control_guid_cases, 1},
+    {"shadow-control-tag", plex_candidate_tag_index_db, 1, plex_shadow_control_tag_cases, 1},
+    {"shadow-control-ondeck", plex_candidate_ondeck_index_db, 1, plex_shadow_control_ondeck_cases, 1}
+};
+
+static const rsh_case_spec plex_shadow_post_close_cases[] = {
+    {
+        .label = "shadow-all-modes-log",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_LOG_CAPTURE,
+            .assert_custom = rsh_custom_adapter_shadow_log_assert,
+        }
+    }
+};
+
+#undef PLEX_SHADOW_CASE
+
 static const rsh_case_spec plex_ondeck_threshold_main_cases[] = {
     PLEX_ICU_SQL_CASE_PAIR(
         "ondeck-threshold-exact", "candidate", ONDECK_THRESHOLD_SQL,
@@ -3830,6 +4142,10 @@ static const rsh_env_assignment plex_negative_control_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
         .value = {.state = RSH_ENV_UNSET}
     }
 };
@@ -4137,6 +4453,26 @@ static const rsh_run_spec plex_runs[] = {
         "ondeck-capture-miss-log", plex_exec_ondeck_env,
         plex_ondeck_capture_miss_phases,
         plex_ondeck_capture_miss_post_close_cases
+    ),
+    NATIVE_EXEC_LOG_RUN(
+        "shadow-all-modes", plex_shadow_env,
+        plex_shadow_phases, plex_shadow_post_close_cases
+    ),
+    NATIVE_RUN(
+        "shadow-unset-control", plex_shadow_unset_control_env,
+        plex_shadow_control_phases
+    ),
+    NATIVE_RUN(
+        "shadow-one-control", plex_shadow_one_control_env,
+        plex_shadow_control_phases
+    ),
+    NATIVE_RUN(
+        "shadow-empty-control", plex_shadow_empty_control_env,
+        plex_shadow_control_phases
+    ),
+    NATIVE_RUN(
+        "shadow-false-control", plex_shadow_false_control_env,
+        plex_shadow_control_phases
     ),
     {
         .dispatch_name = "negative-control-vendor-prepare",

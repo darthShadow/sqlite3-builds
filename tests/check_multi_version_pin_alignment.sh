@@ -84,6 +84,9 @@ awk -F '\t' \
   function valid_arch(value) {
     return value == "linux-x86_64-v2" || value == "linux-x86_64-v3" || value == "linux-arm64"
   }
+  function valid_group(value) {
+    return value ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+  }
   function nonempty(label, value) {
     if (value == "") {
       die(label " is empty")
@@ -93,18 +96,24 @@ awk -F '\t' \
     if ($0 ~ /^[[:space:]]*($|#)/ || $1 == "compat_group") {
       next
     }
-    if (NF != 9) {
+    if (NF != 8) {
       die("malformed compat group row at line " FNR)
     }
     nonempty("compat_group at line " FNR, $1)
     nonempty("compat group mod at line " FNR, $2)
     nonempty("artifact_stem at line " FNR, $4)
-    nonempty("smoke_server_id at line " FNR, $9)
+    nonempty("smoke_server_id at line " FNR, $8)
     if (!valid_mod($2)) {
       die("invalid compat group mod at line " FNR ": " $2)
     }
     if ($1 in compat_mod) {
       die("duplicate compat_group: " $1)
+    }
+    if (!valid_group($1)) {
+      die("invalid compat_group token at line " FNR ": " $1)
+    }
+    if ($2 in mod_group) {
+      die("duplicate compat group for mod: " $2)
     }
     if ($4 in stem_owner) {
       die("duplicate artifact_stem across compat groups: " $4)
@@ -112,30 +121,44 @@ awk -F '\t' \
     stem_owner[$4] = $1
     compat_mod[$1] = $2
     compat_stem[$1] = $4
-    compat_smoke[$1] = $9
+    compat_smoke[$1] = $8
+    mod_group[$2] = $1
     next
   }
   FILENAME == support_file {
     if ($0 ~ /^[[:space:]]*($|#)/ || $1 == "mod") {
       next
     }
-    if (NF != 7) {
+    if (NF != 8) {
       die("malformed runtime support row at line " FNR)
     }
-    for (i = 1; i <= 7; i++) {
+    for (i = 1; i <= 8; i++) {
       nonempty("runtime support field " i " at line " FNR, $i)
     }
     if (!valid_mod($1)) {
       die("invalid runtime support mod at line " FNR ": " $1)
     }
-    if ($5 == "supported" && $3 !~ ("^ghcr[.]io/linuxserver/" $1 ":")) {
-      die("supported runtime image_ref must use canonical GHCR repository at line " FNR ": " $3)
+    if ($5 != "supported" && $5 != "shadow_eligible" && $5 != "pending_pool_review" && $5 != "unsupported") {
+      die("invalid runtime support status at line " FNR ": " $5)
+    }
+    active = ($5 == "supported" || $5 == "shadow_eligible")
+    if (active && $3 !~ ("^ghcr[.]io/linuxserver/" $1 ":")) {
+      die("active runtime image_ref must use canonical GHCR repository at line " FNR ": " $3)
     }
     if (!($4 in compat_mod)) {
       die("runtime support references unknown compat_group at line " FNR ": " $4)
     }
     if (compat_mod[$4] != $1) {
       die("runtime support compat_group/mod mismatch at line " FNR ": " $4)
+    }
+    if ($1 == "plex" && active && $8 !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9a-f]{64}$/) {
+      die("active Plex runtime support row needs an 84-byte bundled SQLite source id: " $2)
+    }
+    if ($1 == "plex" && !active && $8 != "-" && $8 !~ /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9a-f]{64}$/) {
+      die("inactive Plex runtime support row has invalid bundled SQLite source id: " $2)
+    }
+    if ($1 == "emby" && $8 != "-") {
+      die("Emby runtime support row must use - bundled SQLite source id: " $2)
     }
     if ($2 in server_mod) {
       die("duplicate runtime support server_id: " $2)
@@ -145,6 +168,10 @@ awk -F '\t' \
     server_compat[$2] = $4
     server_status[$2] = $5
     compat_used[$4]++
+    if (active) {
+      active_server[$2] = 1
+      active_by_group[$4]++
+    }
     next
   }
   FILENAME == baseline_file {
@@ -177,6 +204,15 @@ awk -F '\t' \
       if ($1 == "detect" && $5 ~ /:pristine$/) {
         pristine_sha[$3 SUBSEP $4 SUBSEP $8] = $12
       }
+      if ($1 == "pre" && $2 == "plex" && $5 ~ /^plex_icu_linked:/) {
+        soname = $5
+        sub(/^plex_icu_linked:/, "", soname)
+        key = $3 SUBSEP $4 SUBSEP soname
+        pre_icu_image[key] = $6
+        pre_icu_path[key] = $8
+        pre_icu_sha[key] = $12
+        pre_icu_seen[key]++
+      }
       if ($1 == "detect" && $2 == "plex") {
         if ($5 != "plex_pms:pristine" &&
             $5 != "plex_pms:patched" &&
@@ -206,11 +242,28 @@ awk -F '\t' \
       next
     }
     if ($1 == "icu-runtime") {
+      if ($2 != "plex" || !($3 in server_mod) || server_mod[$3] != "plex") {
+        die("icu-runtime server/mod mismatch at line " FNR ": " $2 " " $3)
+      }
+      if (!($3 in active_server)) {
+        die("icu-runtime row is not owned by an active Plex server at line " FNR ": " $3)
+      }
       if (!($9 in compat_mod)) {
         die("icu-runtime references unknown compat_group at line " FNR ": " $9)
       }
       if (compat_mod[$9] != "plex") {
         die("icu-runtime compat_group is not Plex at line " FNR ": " $9)
+      }
+      key = $3 SUBSEP $4 SUBSEP $11
+      if (icu_seen[key]++) {
+        die("duplicate icu-runtime tuple at line " FNR ": " $3 " " $4 " " $11)
+      }
+      if (!(key in pre_icu_seen)) {
+        die("icu-runtime has no matching Plex pre row at line " FNR ": " $3 " " $4 " " $11)
+      }
+      if ($6 != pre_icu_image[key] || $8 != pre_icu_path[key] || $12 != pre_icu_sha[key] ||
+          $9 != server_compat[$3] || $8 !~ ("/" $11 "$") || $10 != "linked") {
+        die("version ICU runtime baseline mismatch at line " FNR ": " $3 " " $4 " " $11)
       }
       next
     }
@@ -341,13 +394,28 @@ awk -F '\t' \
       if (server_compat[smoke] != compat) {
         die("compat_group smoke_server_id uses another compat_group: " compat " -> " smoke)
       }
+      if (!(compat in active_by_group)) {
+        die("compat_group has no active runtime-support row: " compat)
+      }
     }
     for (server_id in server_mod) {
       if (!(server_id in baseline_seen)) {
         die("runtime-support server_id has no runtime-baselines rows: " server_id)
       }
-      if (server_mod[server_id] == "plex" && server_status[server_id] == "supported" && !(server_id in pool_server_seen)) {
-        die("supported Plex server_id has no pool-site rows: " server_id)
+      if (server_mod[server_id] == "plex" && (server_id in active_server) && !(server_id in pool_server_seen)) {
+        die("active Plex server_id has no pool-site rows: " server_id)
+      }
+      if (server_mod[server_id] == "plex" && server_status[server_id] == "pending_pool_review" && (server_id in pool_server_seen)) {
+        die("pending_pool_review has complete evidence: " server_id)
+      }
+    }
+    for (key in pre_icu_seen) {
+      split(key, key_parts, SUBSEP)
+      if (key_parts[1] in active_server && pre_icu_seen[key] != 1) {
+        die("active Plex pre ICU tuple count drift: " key)
+      }
+      if (key_parts[1] in active_server && icu_seen[key] != 1) {
+        die("active Plex icu-runtime tuple count drift: " key)
       }
     }
     for (pool_key in pool_site_seen) {

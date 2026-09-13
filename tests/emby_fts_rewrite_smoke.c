@@ -52,6 +52,8 @@ static int direct_candidate_column_count;
 static int direct_candidate_outer_index_count;
 static int direct_candidate_inner_index_count;
 static int direct_skipped_calls;
+static int direct_shadowed_calls;
+static obs_rewrite_mode direct_shadowed_mode;
 static const char *direct_skipped_reason;
 static obs_rewrite_mode direct_skipped_mode;
 
@@ -216,6 +218,30 @@ __attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_applied(
     (void)source_len;
     (void)rewritten;
     (void)rewritten_len;
+}
+
+__attribute__((visibility("hidden"))) SQLITE_API int
+obs_rewrite_shadow_enabled(void) {
+    const char *value = getenv("SQLITE3_DISABLE_SHADOW_MODE");
+    return value && strcmp(value, "0") == 0;
+}
+
+__attribute__((visibility("hidden"))) SQLITE_API void
+obs_log_rewrite_shadowed(
+    obs_rewrite_mode mode,
+    sqlite3 *db,
+    const char *source_sql,
+    size_t source_len,
+    const char *rewritten_sql,
+    size_t rewritten_len
+) {
+    (void)db;
+    (void)source_sql;
+    (void)source_len;
+    (void)rewritten_sql;
+    (void)rewritten_len;
+    direct_shadowed_calls++;
+    direct_shadowed_mode = mode;
 }
 
 __attribute__((visibility("hidden"))) SQLITE_API void obs_log_rewrite_skipped(
@@ -2125,7 +2151,8 @@ static const char *const emby_controlled_env_gates[] = {
     "SQLITE3_DISABLE_EMBY_FANOUT_REWRITE",
     "SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE",
     "SQLITE3_DISABLE_STMT_TRACE",
-    "SQLITE3_DISABLE_REWRITE_APPLIED_SQL"
+    "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
+    "SQLITE3_DISABLE_SHADOW_MODE"
 };
 
 #define EMBY_ENV_UNSET(gate_name) \
@@ -2141,7 +2168,8 @@ static const char *const emby_controlled_env_gates[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"), \
     EMBY_ENV_UNSET("SQLITE3_DISABLE_PLEX_FTS_REWRITE"), \
     EMBY_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"), \
-    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL")
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 
 static const rsh_env_assignment emby_fts_default_env[] = {
     EMBY_NATIVE_ENV_COMMON,
@@ -2257,7 +2285,8 @@ static const rsh_env_assignment emby_dashboard_matcher_negatives_env[] = {
     EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"),
-    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL")
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 };
 
 static const rsh_env_assignment emby_d8_index_definition_env[] = {
@@ -2269,7 +2298,8 @@ static const rsh_env_assignment emby_d8_index_definition_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
-    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL")
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 };
 
 static const rsh_env_assignment emby_d8_observability_env[] = {
@@ -2281,8 +2311,51 @@ static const rsh_env_assignment emby_d8_observability_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
-    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL")
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 };
+
+static const rsh_env_assignment emby_shadow_env[] = {
+    EMBY_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_PLEX_FTS_REWRITE"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "0")
+};
+
+#define EMBY_SHADOW_CONTROL_ENV(shadow_assignment) \
+    EMBY_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"), \
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"), \
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_PLEX_FTS_REWRITE"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"), \
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
+    shadow_assignment
+
+static const rsh_env_assignment emby_shadow_unset_control_env[] = {
+    EMBY_SHADOW_CONTROL_ENV(EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE"))
+};
+static const rsh_env_assignment emby_shadow_one_control_env[] = {
+    EMBY_SHADOW_CONTROL_ENV(EMBY_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "1"))
+};
+static const rsh_env_assignment emby_shadow_empty_control_env[] = {
+    EMBY_SHADOW_CONTROL_ENV(EMBY_ENV_EMPTY("SQLITE3_DISABLE_SHADOW_MODE"))
+};
+static const rsh_env_assignment emby_shadow_false_control_env[] = {
+    EMBY_SHADOW_CONTROL_ENV(
+        EMBY_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "false")
+    )
+};
+
+#undef EMBY_SHADOW_CONTROL_ENV
 
 static const rsh_env_assignment emby_d8_master_disabled_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"),
@@ -2293,7 +2366,8 @@ static const rsh_env_assignment emby_d8_master_disabled_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "0"),
-    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL")
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 };
 
 #undef EMBY_NATIVE_ENV_COMMON
@@ -8693,6 +8767,65 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
     char *mixed_bind_sql;
 
     (void)immutable_data;
+    if (getenv("SQLITE3_DISABLE_SHADOW_MODE") &&
+        strcmp(getenv("SQLITE3_DISABLE_SHADOW_MODE"), "0") == 0) {
+        char *browse_sql = make_browse_sql();
+        char *favorites_sql = make_favorites_sql();
+        char *resume_sql = make_resume_sql();
+        char *people_sql = make_people_sql();
+        char *shadow_links_sql = make_links_search_sql("2,3");
+        char *shadow_resume_simple_sql = make_resume_simple_sql(1, "12");
+        char *shadow_similar_sql = make_similar_sql();
+        char *shadow_latest_sql = make_latest_sql("A.Id ", "12");
+        char *shadow_movies_sql = make_movies_latest_sql(1, "100", "42", "12");
+        char *shadow_mixed_sql = make_mixed_latest_sql("42", "3");
+
+        expect_sql(
+            db, "shadow-fts", emby_positive_presentation_sql, -1, 2,
+            emby_positive_presentation_sql, 0
+        );
+        expect_sql(db, "shadow-browse", browse_sql, -1, 2, browse_sql, 0);
+        expect_sql(
+            db, "shadow-favorites", favorites_sql, -1, 2, favorites_sql, 0
+        );
+        expect_sql(db, "shadow-resume", resume_sql, -1, 2, resume_sql, 0);
+        expect_sql(db, "shadow-people", people_sql, -1, 2, people_sql, 0);
+        expect_sql(
+            db, "shadow-links", shadow_links_sql, -1, 2,
+            shadow_links_sql, 0
+        );
+        expect_sql(
+            db, "shadow-resume-simple", shadow_resume_simple_sql, -1, 2,
+            shadow_resume_simple_sql, 0
+        );
+        expect_sql(
+            db, "shadow-similar", shadow_similar_sql, -1, 2,
+            shadow_similar_sql, 0
+        );
+        expect_sql(
+            db, "shadow-episodes", shadow_latest_sql, -1, 2,
+            shadow_latest_sql, 0
+        );
+        expect_sql(
+            db, "shadow-movies", shadow_movies_sql, -1, 2,
+            shadow_movies_sql, 0
+        );
+        expect_mixed_latest_sql(
+            db, "shadow-mixed", shadow_mixed_sql, shadow_mixed_sql, 0, 0
+        );
+
+        free(browse_sql);
+        free(favorites_sql);
+        free(resume_sql);
+        free(people_sql);
+        free(shadow_links_sql);
+        free(shadow_resume_simple_sql);
+        free(shadow_similar_sql);
+        free(shadow_latest_sql);
+        free(shadow_movies_sql);
+        free(shadow_mixed_sql);
+        return SQLITE_OK;
+    }
     links_sql = make_links_search_sql("2,3");
     links_repl = make_exists_links_one("100", "2,3");
     links_expected = replace_once(
@@ -9459,6 +9592,91 @@ static const rsh_case_spec emby_d8_observability_post_close_cases[] = {
     }
 };
 
+static int rsh_custom_adapter_emby_shadow_log_assert(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const char *const needles[] = {
+        "event=rewrite_shadowed target=emby mode=fts+membership",
+        "event=rewrite_shadowed target=emby mode=fanout+browse",
+        "event=rewrite_shadowed target=emby mode=fanout+favorites",
+        "event=rewrite_shadowed target=emby mode=fanout+links_search",
+        "event=rewrite_shadowed target=emby mode=fanout+people",
+        "event=rewrite_shadowed target=emby mode=fanout+resume",
+        "event=rewrite_shadowed target=emby mode=fanout+resume_simple",
+        "event=rewrite_shadowed target=emby mode=fanout+similar",
+        "event=rewrite_shadowed target=emby mode=dashboard+episodes_latest",
+        "event=rewrite_shadowed target=emby mode=dashboard+movies_latest",
+        "event=rewrite_shadowed target=emby mode=dashboard+mixed_latest"
+    };
+    size_t i;
+
+    (void)immutable_data;
+    for (i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        require_int(
+            needles[i], count_occurrences(context->captured_stderr, needles[i]), 1
+        );
+    }
+    require_absent(
+        "shadow-all-modes/no-applied", context->captured_stderr,
+        "event=rewrite_applied"
+    );
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_shadow_result_parity_cases[] = {
+    {
+        .label = "shadow-fts-result-parity",
+        .kind = RSH_CASE_CONTRACT_PARITY,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.contract_parity = {
+            .vendor_role = "vendor",
+            .candidate_role = "candidate",
+            .vendor_sql = emby_d6_row_parity_ordered_sql,
+            .candidate_source_sql = emby_d6_row_parity_ordered_sql,
+            .expected_candidate_sql = emby_d6_row_parity_ordered_sql,
+            .prepare = EMBY_PREPARE_V2,
+            .bind = bind_search_term,
+            .bind_ctx = (void *)"(\"alpha\"*) OR (\"alpha\"*)",
+            .shadow_expects_original_sql = 1,
+            .minimum_rows = 5
+        }
+    }
+};
+
+static const rsh_phase_spec emby_shadow_phases[] = {
+    {
+        .label = "shadow-all-modes",
+        .dbs = emby_d8_observability_primary_dbs,
+        .db_count = sizeof(emby_d8_observability_primary_dbs) /
+                    sizeof(emby_d8_observability_primary_dbs[0]),
+        .cases = emby_d8_observability_primary_cases,
+        .case_count = sizeof(emby_d8_observability_primary_cases) /
+                      sizeof(emby_d8_observability_primary_cases[0])
+    },
+    {
+        .label = "shadow-result-parity",
+        .dbs = emby_d6_row_parity_dbs,
+        .db_count = sizeof(emby_d6_row_parity_dbs) /
+                    sizeof(emby_d6_row_parity_dbs[0]),
+        .cases = emby_shadow_result_parity_cases,
+        .case_count = sizeof(emby_shadow_result_parity_cases) /
+                      sizeof(emby_shadow_result_parity_cases[0])
+    }
+};
+
+static const rsh_case_spec emby_shadow_post_close_cases[] = {
+    {
+        .label = "shadow-all-modes-log",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_LOG_CAPTURE,
+            .assert_custom = rsh_custom_adapter_emby_shadow_log_assert,
+        }
+    }
+};
+
 static int rsh_custom_adapter_emby_d8_master_disabled_producer(
     const rsh_case_context *context,
     const void *immutable_data
@@ -9591,6 +9809,54 @@ static int rsh_custom_adapter_emby_direct_test_api(
     sqlite3 *db = rsh_context_db(context, "candidate");
 
     (void)immutable_data;
+    if (getenv("SQLITE3_DISABLE_SHADOW_MODE") &&
+        strcmp(getenv("SQLITE3_DISABLE_SHADOW_MODE"), "0") == 0) {
+        const char *sqls[2];
+        obs_rewrite_mode modes[2] = {
+            OBS_MODE_EMBY_FTS,
+            OBS_MODE_EMBY_EPISODES_LATEST
+        };
+        char *latest_sql = make_latest_sql("A.Id ", "12");
+        size_t i;
+
+        sqls[0] = emby_positive_presentation_sql;
+        sqls[1] = latest_sql;
+        for (i = 0; i < 2; i++) {
+            sqlite3_stmt *stmt = NULL;
+            const char *tail = NULL;
+            int rc;
+
+            direct_original_sql = sqls[i];
+            direct_fault = DIRECT_FAULT_NONE;
+            direct_candidate_calls = 0;
+            direct_original_calls = 0;
+            direct_shadowed_calls = 0;
+            direct_shadowed_mode = OBS_MODE_NONE;
+            rc = emby_fts_rewrite_prepare(
+                db, sqls[i], -1, 0, &stmt, &tail,
+                FTS_REWRITE_PREPARE_V2
+            );
+            require_int("direct-shadow/rc", rc, SQLITE_OK);
+            require_int(
+                "direct-shadow/candidate-calls", direct_candidate_calls, 1
+            );
+            require_int(
+                "direct-shadow/original-calls", direct_original_calls, 1
+            );
+            require_int(
+                "direct-shadow/logger-calls", direct_shadowed_calls, 1
+            );
+            require_int(
+                "direct-shadow/logger-mode", direct_shadowed_mode, modes[i]
+            );
+            require_str_eq("direct-shadow/sql", sqlite3_sql(stmt), sqls[i]);
+            require_int(
+                "direct-shadow/finalize", sqlite3_finalize(stmt), SQLITE_OK
+            );
+        }
+        free(latest_sql);
+        return SQLITE_OK;
+    }
 #ifdef EMBY_FTS_REWRITE_TEST_LITERAL_MATCH
     rsh_run_sql_exact(
         &emby_suite_spec, &emby_direct_test_api_literal_assertion, context,
@@ -10159,6 +10425,10 @@ static const rsh_env_assignment emby_negative_control_env[] = {
     {
         .name = "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
         .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_SHADOW_MODE",
+        .value = {.state = RSH_ENV_UNSET}
     }
 };
 
@@ -10359,6 +10629,9 @@ static const rsh_run_spec emby_runs[] = {
 #ifdef EMBY_FTS_REWRITE_DIRECT_TEST
     NATIVE_DIRECT_RUN(
         "direct-test-api", emby_fts_zero_env, emby_direct_test_api_phases
+    ),
+    NATIVE_DIRECT_RUN(
+        "direct-shadow", emby_shadow_env, emby_direct_test_api_phases
     ),
     NATIVE_DIRECT_RUN(
         "direct-fail-open-episodes", emby_latest_native_env,
@@ -10567,6 +10840,27 @@ static const rsh_run_spec emby_runs[] = {
         "observability-logs", emby_d8_observability_env,
         emby_d8_observability_phases,
         emby_d8_observability_post_close_cases
+    ),
+    NATIVE_EXEC_LOG_RUN(
+        "shadow-all-modes", emby_shadow_env,
+        emby_shadow_phases,
+        emby_shadow_post_close_cases
+    ),
+    NATIVE_RUN(
+        "shadow-unset-control", emby_shadow_unset_control_env,
+        emby_shadow_phases
+    ),
+    NATIVE_RUN(
+        "shadow-one-control", emby_shadow_one_control_env,
+        emby_shadow_phases
+    ),
+    NATIVE_RUN(
+        "shadow-empty-control", emby_shadow_empty_control_env,
+        emby_shadow_phases
+    ),
+    NATIVE_RUN(
+        "shadow-false-control", emby_shadow_false_control_env,
+        emby_shadow_phases
     ),
     NATIVE_EXEC_LOG_RUN(
         "observability-master-disabled", emby_d8_master_disabled_env,

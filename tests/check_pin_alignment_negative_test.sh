@@ -26,6 +26,8 @@ stage_scratch() {
     "$scratch/docker-library" \
     "$scratch/docker-build-base" \
     "$scratch/docs" \
+    "$scratch/docs/architecture" \
+    "$scratch/docs/invariants" \
     "$scratch/lsio-mods/shared/cont-init-fragments" \
     "$scratch/src" \
     "$scratch/tools/ci" \
@@ -52,9 +54,24 @@ stage_scratch() {
   cp "$repo_root/docker-build-base/Dockerfile" "$scratch/docker-build-base/Dockerfile"
   cp "$repo_root/docker-build-base/ubuntu-toolchain-r-test.asc" "$scratch/docker-build-base/ubuntu-toolchain-r-test.asc"
   cp "$repo_root/CLAUDE.md" "$scratch/CLAUDE.md"
+  cp "$repo_root/README.md" "$scratch/README.md"
   cp "$repo_root/docs/env-vars.md" "$scratch/docs/env-vars.md"
   cp "$repo_root/docs/baked-pins-schema.md" "$scratch/docs/baked-pins-schema.md"
   cp "$repo_root/docs/runtime-baseline-derivation.md" "$scratch/docs/runtime-baseline-derivation.md"
+  cp "$repo_root/tests/plex_fts_rewrite_smoke.c" "$scratch/tests/plex_fts_rewrite_smoke.c"
+  cp "$repo_root/tests/emby_fts_rewrite_smoke.c" "$scratch/tests/emby_fts_rewrite_smoke.c"
+  cp "$repo_root/tests/stmt_trace_smoke.c" "$scratch/tests/stmt_trace_smoke.c"
+  cp "$repo_root/tests/plex_fts_rewrite_prepare_bench.c" "$scratch/tests/plex_fts_rewrite_prepare_bench.c"
+  cp "$repo_root/tests/emby_fts_rewrite_prepare_bench.c" "$scratch/tests/emby_fts_rewrite_prepare_bench.c"
+  cp "$repo_root/docs/architecture.md" "$scratch/docs/architecture.md"
+  cp "$repo_root/docs/architecture/build.md" "$scratch/docs/architecture/build.md"
+  cp "$repo_root/docs/architecture/lsio-mods.md" "$scratch/docs/architecture/lsio-mods.md"
+  cp "$repo_root/docs/architecture/observability.md" "$scratch/docs/architecture/observability.md"
+  cp "$repo_root/docs/architecture/rewrite-engine.md" "$scratch/docs/architecture/rewrite-engine.md"
+  cp "$repo_root/docs/architecture/smoke-tests.md" "$scratch/docs/architecture/smoke-tests.md"
+  cp "$repo_root/docs/extending.md" "$scratch/docs/extending.md"
+  cp "$repo_root/docs/invariants/sqlite3-builds.md" "$scratch/docs/invariants/sqlite3-builds.md"
+  cp "$repo_root/docs/plex-pool-patch-derivation.md" "$scratch/docs/plex-pool-patch-derivation.md"
   cp "$repo_root/src/auto_extension.c" "$scratch/src/auto_extension.c"
   cp "$repo_root/src/emby_fts_rewrite.c" "$scratch/src/emby_fts_rewrite.c"
   cp "$repo_root/src/fts_lex.c" "$scratch/src/fts_lex.c"
@@ -68,6 +85,7 @@ stage_scratch() {
   cp "$repo_root/docs/runbooks/query-measure/families/emby-fanout.sh" "$scratch/docs/runbooks/query-measure/families/emby-fanout.sh"
   cp "$repo_root/docs/runbooks/query-measure/families/emby-search.sh" "$scratch/docs/runbooks/query-measure/families/emby-search.sh"
   cp "$repo_root/docs/runbooks/query-measure/families/emby-dashboard.sh" "$scratch/docs/runbooks/query-measure/families/emby-dashboard.sh"
+  cp "$repo_root/docs/runbooks/slow-query-investigation.md" "$scratch/docs/runbooks/slow-query-investigation.md"
   cp "$repo_root/tests/abi_obsolete_config_ops_test.sh" "$scratch/tests/abi_obsolete_config_ops_test.sh"
   cp "$repo_root/tests/stage_lsio_mod_baked_pins_test.sh" "$scratch/tests/stage_lsio_mod_baked_pins_test.sh"
   cp "$repo_root/tools/ci/mod-bake-smoke.sh" "$scratch/tools/ci/mod-bake-smoke.sh"
@@ -494,6 +512,122 @@ PY
       ' "$scratch/CLAUDE.md" > "$scratch/CLAUDE.md.tmp"
       mv "$scratch/CLAUDE.md.tmp" "$scratch/CLAUDE.md"
       ;;
+    compat-nine-column)
+      awk 'BEGIN { FS=OFS="\t" } { $9="extra"; print }' \
+        "$scratch/pins/library-compat-groups.tsv" > "$scratch/pins/library-compat-groups.tsv.tmp"
+      mv "$scratch/pins/library-compat-groups.tsv.tmp" "$scratch/pins/library-compat-groups.tsv"
+      ;;
+    support-seven-column)
+      cut -f1-7 "$scratch/pins/runtime-support.tsv" > "$scratch/pins/runtime-support.tsv.tmp"
+      mv "$scratch/pins/runtime-support.tsv.tmp" "$scratch/pins/runtime-support.tsv"
+      ;;
+    active-plex-source-id-malformed)
+      awk 'BEGIN { FS=OFS="\t" } $1=="plex" && ($5=="supported" || $5=="shadow_eligible") { $8="bad" } { print }' \
+        "$scratch/pins/runtime-support.tsv" > "$scratch/pins/runtime-support.tsv.tmp"
+      mv "$scratch/pins/runtime-support.tsv.tmp" "$scratch/pins/runtime-support.tsv"
+      ;;
+    emby-source-id-present)
+      awk 'BEGIN { FS=OFS="\t" } $1=="emby" { $8="2022-09-29 15:55:41 a29f9949895322123f7c38fbe94c649a9d6e6c9cd0c3b41c96d694552f26b309" } { print }' \
+        "$scratch/pins/runtime-support.tsv" > "$scratch/pins/runtime-support.tsv.tmp"
+      mv "$scratch/pins/runtime-support.tsv.tmp" "$scratch/pins/runtime-support.tsv"
+      ;;
+    shadow-mode-wrong-polarity)
+      python3 - "$scratch/src/observability.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = 'strcmp(shadow_mode, "0") == 0'
+new = 'strcmp(shadow_mode, "1") == 0'
+if text.count(old) != 1:
+    raise SystemExit("shadow polarity fixture missing or ambiguous")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    shadow-range-marker-comment-only)
+      python3 - "$scratch/src/observability.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '        &g_rewrite_shadow,\n'
+new = '        /*\n' + old + '        */\n'
+if text.count(old) != 1:
+    raise SystemExit("shadow range marker fixture missing or ambiguous")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    shadow-line-marker-comment-only)
+      python3 - "$scratch/src/observability.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '    obs_logf("observability", "event=rewrite_shadow_mode state=on");\n'
+new = '    /*\n' + old + '    */\n'
+if text.count(old) != 1:
+    raise SystemExit("shadow exact-line marker fixture missing or ambiguous")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    shadow-plex-commit-missing)
+      python3 - "$scratch/src/plex_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import re
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+pattern = re.compile(r'    if \(obs_rewrite_shadow_enabled\(\)\) \{.*?\n    \}\n', re.DOTALL)
+text, count = pattern.subn('', text, count=1)
+if count != 1:
+    raise SystemExit("Plex shadow branch fixture missing or ambiguous")
+path.write_text(text)
+PY
+      ;;
+    shadow-emby-slow-commit-missing)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import re
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+pattern = re.compile(r'    if \(obs_rewrite_shadow_enabled\(\)\) \{.*?\n    \}\n', re.DOTALL)
+text, count = pattern.subn('', text, count=1)
+if count != 1:
+    raise SystemExit("Emby slow shadow branch fixture missing or ambiguous")
+path.write_text(text)
+PY
+      ;;
+    shadow-plex-applied-before-branch)
+      python3 - "$scratch/src/plex_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import re
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+call = re.search(r'    plex_log_rewrite_applied\(\n.*?\n    \);\n', text, re.DOTALL)
+anchor = '    if (obs_rewrite_shadow_enabled()) {\n'
+if call is None or text.count(anchor) != 1:
+    raise SystemExit("Plex shadow ordering fixture missing or ambiguous")
+text = text[:call.start()] + text[call.end():]
+text = text.replace(anchor, call.group(0) + anchor, 1)
+path.write_text(text)
+PY
+      ;;
+    shadow-plex-mode-assertion-missing)
+      python3 - "$scratch/tests/plex_fts_rewrite_smoke.c" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '"event=rewrite_shadowed target=plex mode=fts+tag_type"'
+new = '"event=rewrite_shadowed target=plex mode=fts+tag-type-missing"'
+if text.count(old) != 1:
+    raise SystemExit("Plex per-mode shadow assertion fixture missing or ambiguous")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
     emby-readiness-definition-prefix-drift)
       python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
 from pathlib import Path
@@ -561,15 +695,18 @@ PY
     maintenance-source-id-literal-drift)
       python3 - "$scratch/pins/versions.env" <<'PY'
 from pathlib import Path
+import re
 import sys
 
 path = Path(sys.argv[1])
 text = path.read_text()
-old = "SQLITE_SOURCE_ID=2026-06-26%2020:14:12%20"
-new = "SQLITE_SOURCE_ID=2026-06-26%2020:14:13%20"
-if text.count(old) != 1:
+pattern = re.compile(r"^SQLITE_SOURCE_ID=([0-9]{4}-[0-9]{2}-[0-9]{2}%20[0-9]{2}:[0-9]{2}:[0-9]{2}%20[0-9a-f]{64})$", re.MULTILINE)
+matches = pattern.findall(text)
+if len(matches) != 1:
     raise SystemExit("maintenance source-id pin fixture missing or ambiguous")
-path.write_text(text.replace(old, new, 1))
+source_id = matches[0]
+mutated = source_id[:-1] + ("0" if source_id[-1] != "0" else "1")
+path.write_text(pattern.sub(f"SQLITE_SOURCE_ID={mutated}", text, count=1))
 PY
       ;;
     maintenance-versions-env-reintroduced)
@@ -608,6 +745,100 @@ PY
         '/usr/lib/plexmediaserver/Plex Media Server' - - - \
         ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff \
         >> "$scratch/pins/runtime-baselines.tsv"
+      ;;
+    shadow-doc-wrong-polarity)
+      sed 's/Literal `0` turns shadow mode on[.]/Literal `1` turns shadow mode on./' \
+        "$scratch/docs/env-vars.md" >"$scratch/docs/env-vars.md.tmp"
+      mv "$scratch/docs/env-vars.md.tmp" "$scratch/docs/env-vars.md"
+      ;;
+    shadow-no-bypass-missing)
+      grep -Fv 'Runtime SHA mismatch has no bypass environment variable.' \
+        "$scratch/docs/architecture.md" >"$scratch/docs/architecture.md.tmp"
+      mv "$scratch/docs/architecture.md.tmp" "$scratch/docs/architecture.md"
+      ;;
+    baked-schema-stale-line-citation)
+      printf '%s\n' 'Stale citation: tools/example.sh:123' >>"$scratch/docs/baked-pins-schema.md"
+      ;;
+    unversioned-exclusion-row)
+      python3 - "$scratch/docs/plex-pool-patch-derivation.md" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+old = "| `plex-1.43.2` |"
+head, marker, exclusions = text.partition("## Exclusions")
+if not marker or old not in exclusions:
+    raise SystemExit("missing versioned exclusion row")
+path.write_text(head + marker + exclusions.replace(old, "| `linux-arm64` |", 1))
+PY
+      ;;
+    shadow-privacy-missing)
+      grep -Fv '`SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1` removes source and rewritten SQL from both applied and shadow records.' \
+        "$scratch/docs/architecture/observability.md" >"$scratch/docs/architecture/observability.md.tmp"
+      mv "$scratch/docs/architecture/observability.md.tmp" "$scratch/docs/architecture/observability.md"
+      ;;
+    staged-pins-path)
+      printf '%s\n' '/opt/sqlite3-lsio-mod/pins' >>"$scratch/docs/architecture/lsio-mods.md"
+      ;;
+    schema-v3-closure)
+      printf '%s\n' 'legacy_schema="meta|3|release_tag"' >>"$scratch/tools/lsio-mod/stage-lsio-mod.sh"
+      ;;
+    readme-runtime-contract-missing)
+      grep -Fv 'schema v4 `baked-pins.txt` contract and validator rules' \
+        "$scratch/README.md" >"$scratch/README.md.tmp"
+      mv "$scratch/README.md.tmp" "$scratch/README.md"
+      ;;
+    readme-runtime-contract-comment-only)
+      python3 - "$scratch/README.md" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = (
+    'For cold-start runtime support changes, see `docs/extending.md`. For the\n'
+    'schema v4 `baked-pins.txt` contract and validator rules, see\n'
+)
+new = '<!--\n' + old + '-->\n'
+if text.count(old) != 1:
+    raise SystemExit("README runtime contract fixture missing or ambiguous")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    architecture-build-contract-missing)
+      grep -Fv 'Runtime support images live in `pins/runtime-support.tsv`.' \
+        "$scratch/docs/architecture/build.md" >"$scratch/docs/architecture/build.md.tmp"
+      mv "$scratch/docs/architecture/build.md.tmp" "$scratch/docs/architecture/build.md"
+      ;;
+    architecture-lsio-activation-missing)
+      grep -Fv '`shadow_eligible` installs only when `SQLITE3_DISABLE_SHADOW_MODE` is literal' \
+        "$scratch/docs/architecture/lsio-mods.md" >"$scratch/docs/architecture/lsio-mods.md.tmp"
+      mv "$scratch/docs/architecture/lsio-mods.md.tmp" "$scratch/docs/architecture/lsio-mods.md"
+      ;;
+    architecture-observability-shadow-missing)
+      grep -Fv 'Shadow mode emits `rewrite_shadowed` after a candidate matches and verifies but' \
+        "$scratch/docs/architecture/observability.md" >"$scratch/docs/architecture/observability.md.tmp"
+      mv "$scratch/docs/architecture/observability.md.tmp" "$scratch/docs/architecture/observability.md"
+      ;;
+    architecture-rewrite-commit-missing)
+      grep -Fv 'The Plex path has one common commit point in' \
+        "$scratch/docs/architecture/rewrite-engine.md" >"$scratch/docs/architecture/rewrite-engine.md.tmp"
+      mv "$scratch/docs/architecture/rewrite-engine.md.tmp" "$scratch/docs/architecture/rewrite-engine.md"
+      ;;
+    architecture-smoke-window-missing)
+      grep -Fv '`tools/ci/lib/support-window.sh` is the sole CI selector for active runtime' \
+        "$scratch/docs/architecture/smoke-tests.md" >"$scratch/docs/architecture/smoke-tests.md.tmp"
+      mv "$scratch/docs/architecture/smoke-tests.md.tmp" "$scratch/docs/architecture/smoke-tests.md"
+      ;;
+    extending-activation-guidance-missing)
+      grep -Fv 'Use `shadow_eligible` only after every static detector, target, artifact,' \
+        "$scratch/docs/extending.md" >"$scratch/docs/extending.md.tmp"
+      mv "$scratch/docs/extending.md.tmp" "$scratch/docs/extending.md"
+      ;;
+    slow-query-shadow-procedure-missing)
+      grep -Fv 'Require one `rewrite_shadow_mode state=on` announcement. Collect' \
+        "$scratch/docs/runbooks/slow-query-investigation.md" >"$scratch/docs/runbooks/slow-query-investigation.md.tmp"
+      mv "$scratch/docs/runbooks/slow-query-investigation.md.tmp" "$scratch/docs/runbooks/slow-query-investigation.md"
       ;;
     *)
       fail "unsupported failure case: $name"
@@ -681,6 +912,34 @@ assert_fails_with rewrite-abi-mode-header-missing \
 assert_fails_with stmt-sampling-source-literal 'STMT trace sampling literal-1 override missing'
 assert_fails_with stmt-sampling-doc-literal 'docs/env-vars.md missing exact line'
 assert_fails_with stmt-sampling-claude-literal 'CLAUDE STMT sampling knob missing from CLAUDE.md'
+assert_fails_with compat-nine-column 'malformed compat group row'
+assert_fails_with support-seven-column 'malformed runtime support row'
+assert_fails_with active-plex-source-id-malformed 'active Plex runtime support row needs an 84-byte bundled SQLite source id'
+assert_fails_with emby-source-id-present 'Emby runtime support row must use - bundled SQLite source id'
+assert_fails_with shadow-mode-wrong-polarity 'shadow mode literal-0 semantics'
+assert_fails_with shadow-range-marker-comment-only 'shadow mode literal-0 semantics'
+assert_fails_with shadow-line-marker-comment-only 'src/observability.c missing exact line'
+assert_fails_with shadow-plex-commit-missing 'Plex shadow commit-point count'
+assert_fails_with shadow-emby-slow-commit-missing 'Emby shadow commit-point count'
+assert_fails_with shadow-plex-applied-before-branch 'Plex shadow branch ordering'
+assert_fails_with shadow-plex-mode-assertion-missing \
+  'Plex shadow record assertion missing: mode=fts+tag_type'
+assert_fails_with shadow-doc-wrong-polarity 'docs/env-vars.md shadow mode literal-0 polarity missing'
+assert_fails_with shadow-no-bypass-missing 'runtime SHA no-bypass sentence missing'
+assert_fails_with baked-schema-stale-line-citation 'docs/baked-pins-schema.md contains rejected pattern: [.](sh|tsv):[0-9]'
+assert_fails_with unversioned-exclusion-row 'docs/plex-pool-patch-derivation.md contains rejected pattern:'
+assert_fails_with shadow-privacy-missing 'shadow event privacy contract missing'
+assert_fails_with staged-pins-path 'docs/architecture/lsio-mods.md contains rejected pattern: /opt/sqlite3-lsio-mod/pins'
+assert_fails_with schema-v3-closure 'stale schema-v3 runtime contract'
+assert_fails_with readme-runtime-contract-missing 'README.md missing exact line:'
+assert_fails_with readme-runtime-contract-comment-only 'README.md missing exact line:'
+assert_fails_with architecture-build-contract-missing 'docs/architecture/build.md missing exact line:'
+assert_fails_with architecture-lsio-activation-missing 'docs/architecture/lsio-mods.md missing exact line:'
+assert_fails_with architecture-observability-shadow-missing 'docs/architecture/observability.md missing exact line:'
+assert_fails_with architecture-rewrite-commit-missing 'docs/architecture/rewrite-engine.md missing exact line:'
+assert_fails_with architecture-smoke-window-missing 'docs/architecture/smoke-tests.md missing exact line:'
+assert_fails_with extending-activation-guidance-missing 'docs/extending.md missing exact line:'
+assert_fails_with slow-query-shadow-procedure-missing 'docs/runbooks/slow-query-investigation.md missing exact line:'
 assert_fails_with emby-readiness-definition-prefix-drift \
   'Emby readiness index definition drift: idx_dshadow_emby_latest_movies_dcn_puk'
 assert_fails_with emby-readiness-production-ddl-drift \
