@@ -53,8 +53,8 @@ family_contract_check() {
   while IFS= read -r _case; do family_all_cases | grep -Fx "$_case" >/dev/null || die "unknown CASES entry for emby-dashboard: $_case"; done < <(family_cases)
 }
 
-# These production matcher shapes reject bind parameters. The derived user and
-# ancestor cells therefore remain literals in the raw prepare form by contract.
+# Measurement SQL uses derived literal user, ancestor, and LIMIT values. Runtime
+# matchers separately cover the approved bare-parameter user/LIMIT forms.
 family_parameters() { :; }
 
 family_derive_sql() {
@@ -103,68 +103,64 @@ dashboard_projection() {
   esac
 }
 
+dashboard_render_three_step() {
+  local case_id=$1 fixture representative_limit row_limit projection
+  projection=$(dashboard_projection "$case_id")
+  case "$case_id" in
+    episodes-latest)
+      fixture="${REPO_ROOT}/tests/fixtures/emby-fts-rewrite/latest-episodes-three-step-literal.sql"
+      representative_limit=16
+      row_limit=${DASHBOARD_LIMIT:-12}
+      ;;
+    movies-latest)
+      fixture="${REPO_ROOT}/tests/fixtures/emby-fts-rewrite/latest-movies-three-step-literal.sql"
+      representative_limit=16
+      row_limit=${DASHBOARD_LIMIT:-12}
+      ;;
+    mixed-latest)
+      fixture="${REPO_ROOT}/tests/fixtures/emby-fts-rewrite/latest-mixed-three-step-literal.sql"
+      representative_limit=3
+      row_limit=${DASHBOARD_LIMIT:-3}
+      ;;
+    *) die "unknown Emby dashboard three-step case: $case_id" ;;
+  esac
+  [ -f "$fixture" ] || die "missing Emby dashboard three-step fixture: $fixture"
+  awk -v ancestors="$DASHBOARD_ANCESTORS" \
+      -v user_id="$DASHBOARD_USER_ID" \
+      -v projection="$projection" \
+      -v representative_limit="$representative_limit" \
+      -v row_limit="$row_limit" '
+    {
+      gsub(/100,200/, ancestors)
+      gsub(/UserId=12/, "UserId=" user_id)
+      gsub("LIMIT " representative_limit, "LIMIT " row_limit)
+      gsub(">=" representative_limit, ">=" row_limit)
+      if (projection != "A.Id") {
+        sub(/SELECT A[.]Id FROM ranked/, "SELECT " projection "FROM ranked")
+      }
+      print $0 ";"
+    }
+  ' "$fixture"
+}
+
 family_render() {
   local case_id=$1 arm=$2 projection
   projection=$(dashboard_projection "$case_id")
   case "$case_id:$arm" in
     movies-latest:vendor)
-      printf 'with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s where A.Type=5 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by A.PresentationUniqueKey ORDER BY A.DateCreated DESC LIMIT 12;\n' "$DASHBOARD_ANCESTORS" "$projection" "$DASHBOARD_USER_ID"
+      printf 'with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s where A.Type=5 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by A.PresentationUniqueKey ORDER BY A.DateCreated DESC LIMIT %s;\n' "$DASHBOARD_ANCESTORS" "$projection" "$DASHBOARD_USER_ID" "${DASHBOARD_LIMIT:-12}"
       ;;
     movies-latest:candidate)
-      cat <<SQL
-WITH ranked(id, dc, puk) AS MATERIALIZED (
-  SELECT A.Id,A.DateCreated,A.PresentationUniqueKey
-  FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_movies_dcn_puk
-  WHERE A.Type=5
-    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS))
-    AND NOT EXISTS (SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId=A.UserDataKeyId AND U0.UserId=$DASHBOARD_USER_ID AND U0.played<>0)
-    AND NOT EXISTS (
-      SELECT 1 FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_movies_puk_dc_cover
-      WHERE B.Type=5 AND B.PresentationUniqueKey IS A.PresentationUniqueKey
-        AND ((B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated>A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id<A.Id))
-        AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId IN ($DASHBOARD_ANCESTORS))
-        AND NOT EXISTS (SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=$DASHBOARD_USER_ID AND UB.played<>0)
-    )
-  ORDER BY (A.DateCreated IS NULL) ASC,A.DateCreated DESC,A.PresentationUniqueKey ASC LIMIT 12
-)
-SELECT ${projection}FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id
-LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=$DASHBOARD_USER_ID
-ORDER BY (R.dc IS NULL) ASC,R.dc DESC,R.puk ASC LIMIT 12;
-SQL
+      dashboard_render_three_step movies-latest
       ;;
     mixed-latest:vendor)
-      printf 'with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s where A.Type in (8,5) AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT 3;\n' "$DASHBOARD_ANCESTORS" "$projection" "$DASHBOARD_USER_ID"
+      printf 'with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s where A.Type in (8,5) AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT %s;\n' "$DASHBOARD_ANCESTORS" "$projection" "$DASHBOARD_USER_ID" "${DASHBOARD_LIMIT:-3}"
       ;;
     mixed-latest:candidate)
-      cat <<SQL
-WITH mixed_latest_args(user_id,row_limit) AS MATERIALIZED (VALUES ($DASHBOARD_USER_ID,3)),
-ranked(id,dc,gk) AS MATERIALIZED (
-  SELECT A.Id,A.DateCreated,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)
-  FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk
-  CROSS JOIN mixed_latest_args AS Args
-  WHERE A.Type IN (8,5)
-    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS))
-    AND NOT EXISTS (SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId=A.UserDataKeyId AND U0.UserId=Args.user_id AND U0.played<>0)
-    AND NOT EXISTS (
-      SELECT 1 FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc
-      WHERE B.Type IN (8,5)
-        AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)
-        AND ((B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated>A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id<A.Id))
-        AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId IN ($DASHBOARD_ANCESTORS))
-        AND NOT EXISTS (SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=Args.user_id AND UB.played<>0)
-    )
-  ORDER BY (A.DateCreated IS NULL) ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) ASC
-  LIMIT (SELECT row_limit FROM mixed_latest_args)
-)
-SELECT ${projection}FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id
-CROSS JOIN mixed_latest_args AS Args
-LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=Args.user_id
-ORDER BY (R.dc IS NULL) ASC,R.dc DESC,R.gk ASC
-LIMIT (SELECT row_limit FROM mixed_latest_args);
-SQL
+      dashboard_render_three_step mixed-latest
       ;;
     episodes-latest:vendor)
-      printf 'with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s where A.Type=8 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT 12;\n' "$DASHBOARD_ANCESTORS" "$projection" "$DASHBOARD_USER_ID"
+      printf 'with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s where A.Type=8 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT %s;\n' "$DASHBOARD_ANCESTORS" "$projection" "$DASHBOARD_USER_ID" "${DASHBOARD_LIMIT:-12}"
       ;;
     episodes-latest-single-index:candidate)
       cat <<SQL
@@ -190,7 +186,10 @@ LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.Use
 ORDER BY R.maxdc DESC LIMIT 12;
 SQL
       ;;
-    episodes-latest:candidate|episodes-latest-single-index:vendor)
+    episodes-latest:candidate)
+      dashboard_render_three_step episodes-latest
+      ;;
+    episodes-latest-single-index:vendor)
       cat <<SQL
 WITH ranked(id,dc,gk) AS MATERIALIZED (
   SELECT A.Id,A.DateCreated,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)

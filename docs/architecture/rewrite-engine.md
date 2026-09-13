@@ -555,20 +555,23 @@ SQL.
 The dashboard rewrites are opt-in: literal
 `SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE=0` enables all three; unset, literal `1`, and
 every other value disable all three dashboard families. They are independent of
-FTS, FANOUT, and AUTOPRAGMA. Episodes-Latest and movies-Latest reject bare,
-numbered, and named bind tokens across the whole statement before readiness
-probes. Mixed-Latest accepts one bare anonymous `?` only at each of its user-id
-and LIMIT slots; it rejects numbered/named parameters and every parameter
-outside those two slots.
+FTS, FANOUT, and AUTOPRAGMA. Episodes-Latest and movies-Latest require a literal
+user id and accept either a canonical literal LIMIT from `1` through `32` or
+one bare anonymous `?` in the LIMIT slot. Mixed-Latest accepts a literal or one
+bare `?` at both its user-id and LIMIT slots. Every family rejects numbered or
+named parameters and parameters outside the admitted slots.
 
-Both matchers accept exactly one ancestor CTE grammar: the list form
+The matchers accept exactly one ancestor CTE grammar: the list form
 `AncestorId in (<integers>) )select` or the scalar form with either a
 nonnegative decimal integer or exact `-1` in
 `AncestorId=<integer> )select`. The scalar form has one closing parenthesis;
 the list form retains its list-closing plus CTE-closing pair. Mixed, duplicate,
 bound, other signed, expression, whitespace-split, nonnumeric, or mismatched
-anchor pairs fail open. A positively detected bind emits
-`reason=out_of_scope sub_reason=bind`; a parsed limit outside 12/16/20 emits
+anchor pairs fail open. Captured ancestor bytes must also use canonical JSON
+decimal spelling: `0` and scalar `-1` remain valid, while a multi-digit value
+with a leading zero fails open before candidate construction. A positively
+detected unsupported bind emits `reason=out_of_scope sub_reason=bind`; a parsed
+literal limit outside `1..32` emits
 `reason=out_of_scope sub_reason=limit_unsupported`. Limit parse failure remains
 `reason=capture_miss sub_reason=limit`. Generated SQL renders either validated
 source form as `AncestorId IN (<captured slot>)`.
@@ -576,23 +579,21 @@ source form as `AncestorId IN (<captured slot>)`.
 The mixed matcher is list-only and requires the exact discriminator
 `where A.Type in (8,5) `, the captured 19-column projection, the shared Latest
 FROM anchor, and the exact played/group/MAX/LIMIT tail. Literal user ids are
-unsigned decimals and the only supported literal LIMIT is `3`; either slot can
-instead be one bare `?`. The generated one-row `mixed_latest_args(user_id,row_limit)`
-CTE preserves anonymous parameter count and source order without duplicating
-parameters.
+unsigned decimals, and literal LIMIT follows the shared `1..32` contract.
+Either slot can instead be one bare `?`. The generated args carriers preserve
+anonymous parameter count and source order without duplicating parameters.
 
 `emby_match_episodes_latest` first requires exact Type=8. It emits mode
-`dashboard+episodes_latest` and a date-ordered anti-join using
-`idx_dshadow_emby_latest_episodes_dcn_gk` for the outer scan and
-`idx_dshadow_emby_latest_gk_dc` for the group-ordered inner probe. The paired
-readiness gate requires both named `MediaItems` indexes to have the exact
-`sqlite_master.sql` definitions published by maintenance. The anti-join keeps
-the maximum non-NULL `DateCreated` per
-`coalesce(SeriesPresentationUniqueKey, PresentationUniqueKey)`, uses `IS` for
-the NULL group key, and chooses the lower `Id` for equal dates. NULL wins only
-when every eligible date in the group is NULL. A missing or same-name
-definition-mismatched index fails open before candidate preparation and prepares
-the original SQL through the sampled `reason=index_missing` path.
+`dashboard+episodes_latest` and the three-step count, walk/aggregate, and seek
+statement. The walk uses `idx_dshadow_emby_latest_episodes_dcn_gk`; the seek
+uses `idx_dshadow_emby_latest_gk_dc`. The paired readiness gate requires both
+named `MediaItems` indexes to have the exact `sqlite_master.sql` definitions
+published by maintenance. The count switches at `20000` matching ancestor
+rows. The date-first walk examines at most `20000` rows; if it cannot produce
+the requested groups, the aggregate path completes the group list. The seek
+chooses the newest non-NULL `DateCreated` and then the lower `Id`. A missing or
+same-name definition-mismatched index fails open before candidate preparation
+and prepares the original SQL through the sampled `reason=index_missing` path.
 It rejects `over`, `LastWatchedEpisodes`, series-browse ordering/collation, and
 unsafe projections before copying the validated projection verbatim into the
 owned outer SELECT.
@@ -604,14 +605,13 @@ outer projection structurally instead of requiring one fixed column list:
 empty or over-cap spans, `WithAncestors`, parentheses, aggregate/window
 identifiers, and bare `*` fail open; accepted projection bytes are copied
 verbatim into the owned outer SELECT. It emits mode
-`dashboard+movies_latest` and the movies-Latest date-ordered anti-join using
-`idx_dshadow_emby_latest_movies_dcn_puk` plus
-`idx_dshadow_emby_latest_movies_puk_dc_cover`; it has no native-index
-dependency. The anti-join keeps the maximum non-NULL `DateCreated` per
-`PresentationUniqueKey`, with the lower `Id` as the deterministic tie-break for
-equal dates; NULL wins only when every eligible date in the group is NULL. This
-deliberately replaces the vendor query's unspecified bare-column representative,
-so projected row identity and ordering can differ for multi-row groups. A
+`dashboard+movies_latest` and the same three-step statement with
+`PresentationUniqueKey` as its group key. The walk uses
+`idx_dshadow_emby_latest_movies_dcn_puk`; the seek uses
+`idx_dshadow_emby_latest_movies_puk_dc_cover`. The seek keeps the measured
+partial sorter for the final `Id` tie-break. It chooses the newest non-NULL
+`DateCreated`, then lower `Id`, while preserving the vendor query's grouped row
+contract. A
 no-guard statement is matcher-non-applying: Type=5 passes, the
 guarded tail misses, `capture_miss` logs when observability is enabled, and the
 original statement prepares.
@@ -621,16 +621,31 @@ same cached DASHBOARD gate. It emits `dashboard+mixed_latest` and uses the
 mixed-Latest date-first/group-first index pair:
 outer `idx_dshadow_emby_latest_mixed_dcn_gk` and inner
 `idx_dshadow_emby_latest_mixed_gk_dc`, both exact partial indexes with
-`WHERE Type IN (8,5)`. The anti-join groups on
+`WHERE Type IN (8,5)`. Its count, walk/aggregate, and seek stages group on
 `coalesce(SeriesPresentationUniqueKey, PresentationUniqueKey)` across both
-types, uses `IS` for NULL group keys, ranks non-NULL dates before NULL dates,
-chooses lower `Id` within a date tie, and uses `gk` as the final ranked and
-output ordering key. It silently rejects sibling `over`,
+types. They rank non-NULL dates first, choose lower `Id` within a date tie, and
+use `gk` as the final group ordering key. It silently rejects sibling `over`,
 `LastWatchedEpisodes`, favorite, premiere-date, NATURALSORT, RANDOM, and OFFSET
-shapes before capture. After rewritten prepare it requires an end-mapped tail,
-the accepted anonymous bind count and names, exactly 19 result columns, and
-exactly one occurrence of each forced index name. Every failure finalizes the
-partial candidate and prepares the original once.
+shapes before capture. After rewritten prepare, every Latest family requires
+an end-mapped tail, its exact anonymous bind count and names, its captured
+result-column count, and exactly one occurrence of each forced index name.
+Every failure finalizes the partial candidate and prepares the original once.
+
+Each walk's `head2` CTE forces its family-specific date-first index, orders by
+`(DateCreated IS NULL) ASC`, `DateCreated DESC`, group key ASC, then `Id ASC`,
+and caps input at `20000` rows. The walk-group arm currently obtains group order
+by consuming that stream through `SELECT DISTINCT H.gk` without a separate
+`ORDER BY`. The observed `USE TEMP B-TREE FOR DISTINCT` plan node is an
+implementation detail, not an SQL ordering guarantee.
+
+Literal candidates place the requested LIMIT in the walk-group, decision,
+aggregate, ranked, and final positions. Bound-LIMIT candidates carry one
+`BETWEEN 1 AND 32` predicate, use constant `LIMIT 32` only for the ranked seek,
+and wrap the reconstructed vendor statement as the second `UNION ALL` arm.
+For values outside `1..32`, including NULL, the bare aggregate in `s1` yields
+exactly one row with `c = 0`, while `s2`, `dec`, and `ranked` yield no rows.
+`head2` has a zero cap, `ids` receives `[]`, and only the vendor arm reads
+application tables in the same prepared statement.
 
 Sibling Type traffic is an unlogged clean miss, so none of the three families produces a
 cross-family capture miss. Missing indexes, same-name definition mismatches,
@@ -641,7 +656,7 @@ counters per dashboard mode; `db=` identifies the emitted exemplar rather than
 every handle. Probe errors remain unsuppressed. Episodes requires its exact
 Type=8 index pair, movies requires its exact Type=5 index pair, and mixed
 requires its exact mixed-Latest date-first/group-first index pair definitions
-to prepare the corresponding anti-join.
+to prepare the corresponding three-step candidate.
 DateCreated storage class is not an enablement
 condition because the templates use only native comparison and ordering with no
 cast, arithmetic, or coercion.

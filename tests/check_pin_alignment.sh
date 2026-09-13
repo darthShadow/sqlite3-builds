@@ -130,6 +130,150 @@ require_range_token_count() {
   ' "$file" || fail "$label invalid in $file: expected $expected_count occurrences of $token"
 }
 
+c_active_source() {
+  awk '
+    function emit(c) { out = out c }
+    {
+      out = ""
+      i = 1
+      while (i <= length($0)) {
+        c = substr($0, i, 1)
+        n = i < length($0) ? substr($0, i + 1, 1) : ""
+        if (state == "block") {
+          if (c == "*" && n == "/") { state = "code"; i += 2 }
+          else i++
+        } else if (state == "string" || state == "char") {
+          quote = state == "string" ? "\"" : "\047"
+          if (c == "\\") i += 2
+          else if (c == quote) { state = "code"; emit(" "); i++ }
+          else i++
+        } else if (c == "/" && n == "*") {
+          state = "block"; emit(" "); i += 2
+        } else if (c == "/" && n == "/") {
+          break
+        } else if (c == "\"") {
+          state = "string"; emit(" "); i++
+        } else if (c == "\047") {
+          state = "char"; emit(" "); i++
+        } else {
+          emit(c); i++
+        }
+      }
+      print out
+    }
+    END { exit(state == "block" || state == "string" || state == "char") }
+  ' "$1"
+}
+
+require_active_function_arity() {
+  file="$1"
+  function_name="$2"
+  expected_arity="$3"
+  label="$4"
+  c_active_source "$file" | awk -v name="$function_name" -v expected="$expected_arity" '
+    $0 ~ "^[[:space:]]*static .*" name "[(]" { found++; active = 1 }
+    active {
+      declaration = declaration " " $0
+      if (index($0, "{")) active = 0
+    }
+    END {
+      if (found != 1 || active) exit 1
+      start = index(declaration, name "(") + length(name) + 1
+      depth = 1
+      commas = 0
+      nonspace = 0
+      for (i = start; i <= length(declaration); i++) {
+        c = substr(declaration, i, 1)
+        if (c == "(") depth++
+        else if (c == ")") {
+          depth--
+          if (depth == 0) break
+        } else if (depth == 1 && c == ",") commas++
+        else if (depth == 1 && c !~ /[[:space:]]/) nonspace = 1
+      }
+      arity = nonspace ? commas + 1 : 0
+      exit(depth == 0 && arity == expected ? 0 : 1)
+    }
+  ' || fail "$label active declaration arity drifted in $file: expected $expected_arity"
+}
+
+require_active_range_token_count() {
+  file="$1"
+  start="$2"
+  end="$3"
+  token="$4"
+  expected_count="$5"
+  label="$6"
+  c_active_source "$file" | awk -v start="$start" -v end="$end" \
+      -v token="$token" -v expected="$expected_count" '
+    index($0, start) { start_count++; active = 1 }
+    end != "__EOF__" && index($0, end) { end_count++; active = 0 }
+    active {
+      line = $0
+      while ((at = index(line, token)) != 0) {
+        count++
+        line = substr(line, at + length(token))
+      }
+    }
+    END {
+      end_ok = end == "__EOF__" ? 1 : end_count == 1
+      exit(start_count == 1 && end_ok && count == expected ? 0 : 1)
+    }
+  ' || fail "$label active-token gate invalid in $file: expected $expected_count occurrences of $token"
+}
+
+require_active_range_order() {
+  file="$1"
+  start="$2"
+  end="$3"
+  label="$4"
+  expected_sequence="$5"
+  c_active_source "$file" | awk -v start="$start" -v end="$end" \
+      -v expected_sequence="$expected_sequence" '
+    BEGIN {
+      wanted_count = split(expected_sequence, wanted, "|")
+      template_prefix = wanted[1]
+      sub(/_TPL_.*/, "", template_prefix)
+      family_prefix = template_prefix
+      sub(/_(LITERAL|USER_BOUND|LIMIT_BOUND|BOTH_BOUND|BOUND)$/, "", family_prefix)
+      family_variants = family_prefix ~ /_MIXED_LATEST$/ \
+        ? "(LITERAL|USER_BOUND|LIMIT_BOUND|BOTH_BOUND)" \
+        : "(LITERAL|BOUND)"
+      family_template = family_prefix "_" family_variants "_TPL_[0-9]+"
+    }
+    index($0, start) { start_count++; active = 1 }
+    end != "__EOF__" && index($0, end) { end_count++; active = 0 }
+    active && index($0, "pieces[") {
+      line = $0
+      if (line ~ /^[[:space:]]*emby_piece[[:space:]]+pieces\[[0-9]+\][[:space:]]*;[[:space:]]*$/) {
+        declaration_count++
+        next
+      }
+      while (match(line, /pieces\[[0-9]+\][[:space:]]*=[[:space:]]*\(emby_piece\)\{[^{}]*\};/)) {
+        if (substr(line, 1, RSTART - 1) ~ /pieces\[/) invalid = 1
+        assignment = substr(line, RSTART, RLENGTH)
+        compact = assignment
+        gsub(/[[:space:]]/, "", compact)
+        if (compact !~ family_template) invalid = 1
+        if (index(compact, template_prefix "_TPL_") != 0) {
+          seen++
+          expected_index = seen - 1
+          expected = "pieces[" expected_index "]=(emby_piece){" wanted[seen] "};"
+          gsub(/[[:space:]]/, "", expected)
+          if (seen > wanted_count || compact != expected) invalid = 1
+        }
+        line = substr(line, RSTART + RLENGTH)
+      }
+      if (line ~ /pieces\[/) invalid = 1
+    }
+    END {
+      end_ok = end == "__EOF__" ? 1 : end_count == 1
+      exit(start_count == 1 && end_ok && declaration_count == 1 && \
+           !invalid && seen == wanted_count ? 0 : 1)
+    }
+  ' || fail "$label active piece order invalid in $file"
+}
+
 require_range_order() {
   file="$1"
   start="$2"
@@ -349,19 +493,13 @@ check_emby_readiness_index_definitions() {
 
 emby_latest_template_value() {
   emby_contract_template_symbol="$1"
-  emby_contract_gk_name="$2"
-  emby_contract_dcn_name="$3"
-  awk -v symbol="$emby_contract_template_symbol" \
-      -v gk_name="$emby_contract_gk_name" \
-      -v dcn_name="$emby_contract_dcn_name" '
+  awk -v symbol="$emby_contract_template_symbol" '
     $0 ~ "^static const char " symbol "\\[\\] =" {
       active = 1
       found++
     }
     active {
       line = $0
-      gsub(/EMBY_LATEST_EPISODES_DCN_GK_INDEX_NAME/, "\"" dcn_name "\"", line)
-      gsub(/EMBY_LATEST_INDEX_NAME/, "\"" gk_name "\"", line)
       while (match(line, /"[^"]*"/)) {
         printf "%s", substr(line, RSTART + 1, RLENGTH - 2)
         line = substr(line, RSTART + RLENGTH)
@@ -372,6 +510,47 @@ emby_latest_template_value() {
   ' src/emby_fts_rewrite.c
 }
 
+emby_assemble_latest_candidate() {
+  emby_contract_prefix="$1"
+  shift
+  emby_contract_piece=0
+  emby_contract_output=
+  for emby_contract_slot in "$@"; do
+    if ! emby_contract_literal="$(emby_latest_template_value \
+      "${emby_contract_prefix}_TPL_${emby_contract_piece}")"; then
+      fail "Emby Latest template missing or ambiguous: ${emby_contract_prefix}_TPL_${emby_contract_piece}"
+    fi
+    emby_contract_output="${emby_contract_output}${emby_contract_literal}"
+    if [ "$emby_contract_slot" != '__NONE__' ]; then
+      emby_contract_output="${emby_contract_output}${emby_contract_slot}"
+    fi
+    emby_contract_piece=$((emby_contract_piece + 1))
+  done
+  printf '%s' "$emby_contract_output"
+}
+
+emby_require_fixed_count() {
+  local emby_contract_label emby_contract_text emby_contract_needle
+  local emby_contract_expected emby_contract_actual
+  emby_contract_label="$1"
+  emby_contract_text="$2"
+  emby_contract_needle="$3"
+  emby_contract_expected="$4"
+  emby_contract_actual="$(printf '%s' "$emby_contract_text" | \
+    grep -Fo -- "$emby_contract_needle" | wc -l | tr -d ' ' || true)"
+  [ "$emby_contract_actual" = "$emby_contract_expected" ] || \
+    fail "$emby_contract_label count drift: token=$emby_contract_needle observed=$emby_contract_actual expected=$emby_contract_expected"
+}
+
+emby_require_fixture_bytes() {
+  emby_contract_label="$1"
+  emby_contract_candidate="$2"
+  emby_contract_fixture="$3"
+  emby_contract_expected="$(sed -n '1p' "$emby_contract_fixture")"
+  [ "$emby_contract_candidate" = "$emby_contract_expected" ] || \
+    fail "$emby_contract_label assembled candidate diverged from tracked fixture"
+}
+
 normalize_emby_latest_sql() {
   tr '\r\n\t' '   ' | sed -E \
     -e 's/[[:space:]]+/ /g' \
@@ -379,31 +558,146 @@ normalize_emby_latest_sql() {
     -e 's/^ //; s/[[:space:]]*;$//; s/ $//'
 }
 
-check_emby_dashboard_latest_sql_contract() {
+check_emby_dashboard_latest_sql_contracts() {
   emby_contract_runbook='docs/runbooks/query-measure/families/emby-dashboard.sh'
   emby_contract_ancestors='100,200'
-  emby_contract_user='42'
-  emby_contract_limit='12'
-  emby_contract_gk_name="$(c_string_define_value EMBY_LATEST_INDEX_NAME)"
-  emby_contract_dcn_name="$(c_string_define_value EMBY_LATEST_EPISODES_DCN_GK_INDEX_NAME)"
-  emby_contract_tpl_0="$(emby_latest_template_value EMBY_LATEST_TPL_0 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_1="$(emby_latest_template_value EMBY_LATEST_TPL_1 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_2="$(emby_latest_template_value EMBY_LATEST_TPL_2 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_3="$(emby_latest_template_value EMBY_LATEST_TPL_3 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_4="$(emby_latest_template_value EMBY_LATEST_TPL_4 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_5="$(emby_latest_template_value EMBY_LATEST_TPL_5 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_6="$(emby_latest_template_value EMBY_LATEST_TPL_6 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_tpl_7="$(emby_latest_template_value EMBY_LATEST_TPL_7 "$emby_contract_gk_name" "$emby_contract_dcn_name")"
-  emby_contract_projection="$(bash -c '. "$1"; dashboard_projection episodes-latest' bash "$emby_contract_runbook")"
-  emby_contract_runtime="${emby_contract_tpl_0}${emby_contract_ancestors}${emby_contract_tpl_1}${emby_contract_user}${emby_contract_tpl_2}${emby_contract_ancestors}${emby_contract_tpl_3}${emby_contract_user}${emby_contract_tpl_4}${emby_contract_limit}${emby_contract_tpl_5}${emby_contract_projection}${emby_contract_tpl_6}${emby_contract_user}${emby_contract_tpl_7}${emby_contract_limit}"
-  emby_contract_runbook_sql="$(bash -c '. "$1"; DASHBOARD_ANCESTORS=$2; DASHBOARD_USER_ID=$3; family_render episodes-latest candidate' bash "$emby_contract_runbook" "$emby_contract_ancestors" "$emby_contract_user")"
-  emby_contract_runtime_normalized="$(printf '%s' "$emby_contract_runtime" | normalize_emby_latest_sql)"
-  emby_contract_runbook_normalized="$(printf '%s' "$emby_contract_runbook_sql" | normalize_emby_latest_sql)"
-  if [ "$emby_contract_runtime_normalized" != "$emby_contract_runbook_normalized" ]; then
-    printf 'runtime Latest SQL: %s\n' "$emby_contract_runtime_normalized" >&2
-    printf 'runbook Latest SQL: %s\n' "$emby_contract_runbook_normalized" >&2
-    fail 'Emby Episodes Latest runbook SQL diverged from runtime templates'
-  fi
+  emby_contract_user='12'
+  emby_contract_projection='A.Id '
+  emby_contract_mixed_projection='A.type,A.Id,A.IndexNumber,A.Name,A.ParentIndexNumber,A.RunTimeTicks,A.ParentId,A.SeriesName,A.AlbumId,A.SeriesId,A.Images,A.SortIndexNumber,A.SortParentIndexNumber,A.IndexNumberEnd,UserDatas.IsFavorite,UserDatas.Played,UserDatas.PlaybackPositionTicks,UserDatas.AudioStreamIndex,UserDatas.SubtitleStreamIndex '
+  emby_contract_fixture_dir='tests/fixtures/emby-fts-rewrite'
+  for emby_contract_name in \
+    latest-episodes-three-step-literal.sql \
+    latest-episodes-three-step-bound.sql \
+    latest-movies-three-step-literal.sql \
+    latest-movies-three-step-bound.sql \
+    latest-mixed-three-step-literal.sql \
+    latest-mixed-three-step-user-bound.sql \
+    latest-mixed-three-step-limit-bound.sql \
+    latest-mixed-three-step-both-bound.sql
+  do
+    [ -r "$emby_contract_fixture_dir/$emby_contract_name" ] || \
+      fail "Emby Latest tracked fixture missing: $emby_contract_fixture_dir/$emby_contract_name"
+  done
+
+  emby_contract_episodes_source='with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (100,200) )select A.Id from mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=12 where A.Type=8 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT ?'
+  emby_contract_movies_source='with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (100,200) )select A.Id from mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=12 where A.Type=5 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by A.PresentationUniqueKey ORDER BY A.DateCreated DESC LIMIT ?'
+  emby_contract_mixed_source='with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (100,200) )select A.type,A.Id,A.IndexNumber,A.Name,A.ParentIndexNumber,A.RunTimeTicks,A.ParentId,A.SeriesName,A.AlbumId,A.SeriesId,A.Images,A.SortIndexNumber,A.SortParentIndexNumber,A.IndexNumberEnd,UserDatas.IsFavorite,UserDatas.Played,UserDatas.PlaybackPositionTicks,UserDatas.AudioStreamIndex,UserDatas.SubtitleStreamIndex from mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=12 where A.Type in (8,5) AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT ?'
+  emby_contract_episodes_source="$(printf '%s' "$emby_contract_episodes_source" | normalize_emby_latest_sql)"
+  emby_contract_movies_source="$(printf '%s' "$emby_contract_movies_source" | normalize_emby_latest_sql)"
+  emby_contract_mixed_source="$(printf '%s' "$emby_contract_mixed_source" | normalize_emby_latest_sql)"
+  emby_contract_episodes_prefix="${emby_contract_episodes_source%?}"
+  emby_contract_movies_prefix="${emby_contract_movies_source%?}"
+  emby_contract_mixed_prefix="${emby_contract_mixed_source%?}"
+  emby_contract_mixed_user_source="$(printf '%s' "$emby_contract_mixed_source" | sed 's/UserDatas[.]UserId=12/UserDatas.UserId=?/')"
+  emby_contract_mixed_before_user="${emby_contract_mixed_user_source%%\?*}"
+  emby_contract_mixed_after_user="${emby_contract_mixed_user_source#*\?}"
+  emby_contract_mixed_between="${emby_contract_mixed_after_user%?}"
+  emby_contract_mixed_between="${emby_contract_mixed_between# }"
+
+  emby_contract_ep_literal="$(emby_assemble_latest_candidate EMBY_EPISODES_LATEST_LITERAL \
+    "$emby_contract_ancestors" "$emby_contract_user" 16 16 16 "$emby_contract_user" \
+    16 "$emby_contract_user" 16 "$emby_contract_projection" "$emby_contract_user" 16)"
+  emby_contract_ep_bound="$(emby_assemble_latest_candidate EMBY_EPISODES_LATEST_BOUND \
+    '?' "$emby_contract_ancestors" "$emby_contract_user" "$emby_contract_user" \
+    "$emby_contract_user" "$emby_contract_projection" "$emby_contract_user" \
+    "$emby_contract_episodes_prefix" __NONE__)"
+  emby_contract_mv_literal="$(emby_assemble_latest_candidate EMBY_MOVIES_LATEST_LITERAL \
+    "$emby_contract_ancestors" "$emby_contract_user" 16 16 16 "$emby_contract_user" \
+    16 "$emby_contract_user" 16 "$emby_contract_projection" "$emby_contract_user" 16)"
+  emby_contract_mv_bound="$(emby_assemble_latest_candidate EMBY_MOVIES_LATEST_BOUND \
+    '?' "$emby_contract_ancestors" "$emby_contract_user" "$emby_contract_user" \
+    "$emby_contract_user" "$emby_contract_projection" "$emby_contract_user" \
+    "$emby_contract_movies_prefix" __NONE__)"
+  emby_contract_mx_literal="$(emby_assemble_latest_candidate EMBY_MIXED_LATEST_LITERAL \
+    "$emby_contract_ancestors" "$emby_contract_user" 3 3 3 "$emby_contract_user" \
+    3 "$emby_contract_user" 3 "$emby_contract_mixed_projection" "$emby_contract_user" 3)"
+  emby_contract_mx_user_bound="$(emby_assemble_latest_candidate EMBY_MIXED_LATEST_USER_BOUND \
+    '?' "$emby_contract_ancestors" 3 3 3 3 3 "$emby_contract_mixed_projection" 3)"
+  emby_contract_mx_limit_bound="$(emby_assemble_latest_candidate EMBY_MIXED_LATEST_LIMIT_BOUND \
+    "$emby_contract_user" '?' "$emby_contract_ancestors" "$emby_contract_mixed_projection" \
+    "$emby_contract_mixed_prefix" __NONE__)"
+  emby_contract_mx_both_bound="$(emby_assemble_latest_candidate EMBY_MIXED_LATEST_BOTH_BOUND \
+    '?' '?' "$emby_contract_ancestors" "$emby_contract_mixed_projection" \
+    "$emby_contract_mixed_before_user" "$emby_contract_mixed_between" __NONE__)"
+
+  emby_contract_hash_actual="$(sed -n '1p' "$emby_contract_fixture_dir/latest-movies-three-step-literal.sql" | tr -d '\n' | sha256sum | awk '{print $1}')"
+  [ "$emby_contract_hash_actual" = '343c1d9dbd42dbbefd57e474c3390f374ccf5d494ddaae545642598191e60d9a' ] || \
+    fail "movies Latest literal fixture payload SHA-256 drift: observed=$emby_contract_hash_actual expected=343c1d9dbd42dbbefd57e474c3390f374ccf5d494ddaae545642598191e60d9a"
+
+  emby_require_fixture_bytes 'Episodes Latest literal' "$emby_contract_ep_literal" "$emby_contract_fixture_dir/latest-episodes-three-step-literal.sql"
+  emby_require_fixture_bytes 'Episodes Latest bound' "$emby_contract_ep_bound" "$emby_contract_fixture_dir/latest-episodes-three-step-bound.sql"
+  emby_require_fixture_bytes 'movies Latest literal' "$emby_contract_mv_literal" "$emby_contract_fixture_dir/latest-movies-three-step-literal.sql"
+  emby_require_fixture_bytes 'movies Latest bound' "$emby_contract_mv_bound" "$emby_contract_fixture_dir/latest-movies-three-step-bound.sql"
+  emby_require_fixture_bytes 'mixed Latest literal' "$emby_contract_mx_literal" "$emby_contract_fixture_dir/latest-mixed-three-step-literal.sql"
+  emby_require_fixture_bytes 'mixed Latest user-bound' "$emby_contract_mx_user_bound" "$emby_contract_fixture_dir/latest-mixed-three-step-user-bound.sql"
+  emby_require_fixture_bytes 'mixed Latest limit-bound' "$emby_contract_mx_limit_bound" "$emby_contract_fixture_dir/latest-mixed-three-step-limit-bound.sql"
+  emby_require_fixture_bytes 'mixed Latest both-bound' "$emby_contract_mx_both_bound" "$emby_contract_fixture_dir/latest-mixed-three-step-both-bound.sql"
+
+  for emby_contract_hash_row in \
+    'latest-episodes-three-step-literal.sql|12a0447ab14811d803d1749f9fd1e2d5601e04c34278a7a586f3ae3be14ccfad|Episodes' \
+    'latest-mixed-three-step-literal.sql|609a7d91f84e426a1c304502ba879b5ffb22f02abd7c179928866be900652c3a|mixed'
+  do
+    IFS='|' read -r emby_contract_hash_fixture emby_contract_hash_expected emby_contract_hash_family <<EOF
+$emby_contract_hash_row
+EOF
+    emby_contract_hash_actual="$(sed -n '1p' "$emby_contract_fixture_dir/$emby_contract_hash_fixture" | tr -d '\n' | sha256sum | awk '{print $1}')"
+    [ "$emby_contract_hash_actual" = "$emby_contract_hash_expected" ] || \
+      fail "$emby_contract_hash_family Latest literal fixture payload SHA-256 drift: observed=$emby_contract_hash_actual expected=$emby_contract_hash_expected"
+  done
+
+  for emby_contract_row in \
+    'ep_literal|idx_dshadow_emby_latest_episodes_dcn_gk|idx_dshadow_emby_latest_gk_dc' \
+    'ep_bound|idx_dshadow_emby_latest_episodes_dcn_gk|idx_dshadow_emby_latest_gk_dc' \
+    'mv_literal|idx_dshadow_emby_latest_movies_dcn_puk|idx_dshadow_emby_latest_movies_puk_dc_cover' \
+    'mv_bound|idx_dshadow_emby_latest_movies_dcn_puk|idx_dshadow_emby_latest_movies_puk_dc_cover' \
+    'mx_literal|idx_dshadow_emby_latest_mixed_dcn_gk|idx_dshadow_emby_latest_mixed_gk_dc' \
+    'mx_user_bound|idx_dshadow_emby_latest_mixed_dcn_gk|idx_dshadow_emby_latest_mixed_gk_dc' \
+    'mx_limit_bound|idx_dshadow_emby_latest_mixed_dcn_gk|idx_dshadow_emby_latest_mixed_gk_dc' \
+    'mx_both_bound|idx_dshadow_emby_latest_mixed_dcn_gk|idx_dshadow_emby_latest_mixed_gk_dc'
+  do
+    IFS='|' read -r emby_contract_label emby_contract_date_index emby_contract_group_index <<EOF
+$emby_contract_row
+EOF
+    emby_contract_sql=
+    eval "emby_contract_sql=\$emby_contract_$emby_contract_label"
+    emby_require_fixed_count "$emby_contract_label date index" "$emby_contract_sql" "$emby_contract_date_index" 1
+    emby_require_fixed_count "$emby_contract_label group index" "$emby_contract_sql" "$emby_contract_group_index" 1
+  done
+
+  for emby_contract_row in \
+    'ep_literal|0|0|0' 'mv_literal|0|0|0' 'mx_literal|0|0|0' \
+    'ep_bound|1|1|1' 'mv_bound|1|1|1' 'mx_limit_bound|1|1|1' \
+    'mx_both_bound|2|1|1' 'mx_user_bound|1|0|0'
+  do
+    IFS='|' read -r emby_contract_label emby_contract_binds emby_contract_ranges emby_contract_arms <<EOF
+$emby_contract_row
+EOF
+    eval "emby_contract_sql=\$emby_contract_$emby_contract_label"
+    emby_require_fixed_count "$emby_contract_label bind" "$emby_contract_sql" '?' "$emby_contract_binds"
+    emby_require_fixed_count "$emby_contract_label range" "$emby_contract_sql" 'BETWEEN 1 AND 32' "$emby_contract_ranges"
+    emby_require_fixed_count "$emby_contract_label vendor arm" "$emby_contract_sql" 'UNION ALL' "$emby_contract_arms"
+  done
+  for emby_contract_label in ep_bound mv_bound mx_limit_bound mx_both_bound; do
+    eval "emby_contract_sql=\$emby_contract_$emby_contract_label"
+    emby_require_fixed_count "$emby_contract_label ranked cap" "$emby_contract_sql" \
+      'THEN 32 ELSE 0 END)SELECT' 1
+  done
+
+  for emby_contract_family in episodes-latest movies-latest mixed-latest; do
+    case "$emby_contract_family" in
+      episodes-latest) emby_contract_limit=16; emby_contract_fixture=latest-episodes-three-step-literal.sql ;;
+      movies-latest) emby_contract_limit=16; emby_contract_fixture=latest-movies-three-step-literal.sql ;;
+      mixed-latest) emby_contract_limit=3; emby_contract_fixture=latest-mixed-three-step-literal.sql ;;
+    esac
+    emby_contract_runbook_sql="$(bash -c 'REPO_ROOT=$1; . "$2"; DASHBOARD_ANCESTORS=100,200; DASHBOARD_USER_ID=12; DASHBOARD_LIMIT=$3; family_render "$4" candidate' bash "$repo_root" "$emby_contract_runbook" "$emby_contract_limit" "$emby_contract_family")"
+    emby_contract_fixture_sql="$(sed -n '1p' "$emby_contract_fixture_dir/$emby_contract_fixture")"
+    emby_contract_runbook_projection="$(bash -c '. "$1"; dashboard_projection "$2"' bash "$emby_contract_runbook" "$emby_contract_family")"
+    if [ "$emby_contract_family" != mixed-latest ]; then
+      emby_contract_fixture_sql="$(printf '%s' "$emby_contract_fixture_sql" | sed "s|SELECT A[.]Id FROM ranked|SELECT ${emby_contract_runbook_projection}FROM ranked|")"
+    fi
+    [ "$(printf '%s' "$emby_contract_runbook_sql" | normalize_emby_latest_sql)" = "$emby_contract_fixture_sql" ] || \
+      fail "Emby $emby_contract_family runbook SQL diverged from tracked literal fixture"
+  done
 }
 
 legacy_scalar_keys() {
@@ -778,9 +1072,6 @@ require_line src/emby_fts_rewrite.c "        \"AND name='\" EMBY_LATEST_INDEX_NA
 require_line src/emby_fts_rewrite.c "        \"AND name='\" EMBY_LATEST_EPISODES_DCN_GK_INDEX_NAME \"' \""
 require_line src/emby_fts_rewrite.c '        "AND sql='\''" EMBY_LATEST_INDEX_DEFINITION "'\'') "'
 require_line src/emby_fts_rewrite.c '        "AND sql='\''" EMBY_LATEST_EPISODES_DCN_GK_INDEX_DEFINITION "'\'')";'
-require_line src/emby_fts_rewrite.c '    "WITH ranked(id, dc, gk) AS MATERIALIZED ("'
-require_line src/emby_fts_rewrite.c '    "  FROM MediaItems AS A INDEXED BY " EMBY_LATEST_EPISODES_DCN_GK_INDEX_NAME " "'
-require_line src/emby_fts_rewrite.c '    "      FROM MediaItems AS B INDEXED BY " EMBY_LATEST_INDEX_NAME " "'
 require_line scripts/optimize_media_servers.sh '        "CREATE INDEX IF NOT EXISTS idx_dshadow_emby_latest_movies_dcn_puk ON MediaItems ((DateCreated IS NULL), DateCreated DESC, PresentationUniqueKey, Id, UserDataKeyId) WHERE Type = 5;"'
 require_line scripts/optimize_media_servers.sh '        "CREATE INDEX IF NOT EXISTS idx_dshadow_emby_latest_movies_puk_dc_cover ON MediaItems (PresentationUniqueKey, DateCreated, Id, UserDataKeyId) WHERE Type = 5;"'
 require_line scripts/optimize_media_servers.sh '        "CREATE INDEX IF NOT EXISTS idx_dshadow_emby_latest_mixed_dcn_gk ON MediaItems ((DateCreated IS NULL), DateCreated DESC, coalesce(SeriesPresentationUniqueKey, PresentationUniqueKey), Id, UserDataKeyId) WHERE Type IN (8,5);"'
@@ -795,16 +1086,12 @@ require_line src/emby_fts_rewrite.c "        \"AND name='\" EMBY_LATEST_MOVIES_I
 require_line src/emby_fts_rewrite.c "        \"AND name='\" EMBY_LATEST_MOVIES_PUK_DC_INDEX_NAME \"' \""
 require_line src/emby_fts_rewrite.c '        "AND sql='\''" EMBY_LATEST_MOVIES_INDEX_DEFINITION "'\'') "'
 require_line src/emby_fts_rewrite.c '        "AND sql='\''" EMBY_LATEST_MOVIES_PUK_DC_INDEX_DEFINITION "'\'')";'
-require_line src/emby_fts_rewrite.c '    "  FROM MediaItems AS A INDEXED BY " EMBY_LATEST_MOVIES_INDEX_NAME " "'
-require_line src/emby_fts_rewrite.c '    "      FROM MediaItems AS B INDEXED BY " EMBY_LATEST_MOVIES_PUK_DC_INDEX_NAME " "'
 require_line src/emby_fts_rewrite.c '#define EMBY_LATEST_MIXED_DCN_GK_INDEX_NAME "idx_dshadow_emby_latest_mixed_dcn_gk"'
 require_line src/emby_fts_rewrite.c '#define EMBY_LATEST_MIXED_GK_DC_INDEX_NAME "idx_dshadow_emby_latest_mixed_gk_dc"'
 require_line src/emby_fts_rewrite.c "#define EMBY_LATEST_MIXED_DCN_GK_INDEX_DEFINITION \\"
 require_line src/emby_fts_rewrite.c '    " ON MediaItems ((DateCreated IS NULL), DateCreated DESC, coalesce(SeriesPresentationUniqueKey, PresentationUniqueKey), Id, UserDataKeyId) WHERE Type IN (8,5)"'
 require_line src/emby_fts_rewrite.c "#define EMBY_LATEST_MIXED_GK_DC_INDEX_DEFINITION \\"
 require_line src/emby_fts_rewrite.c '    " ON MediaItems (coalesce(SeriesPresentationUniqueKey, PresentationUniqueKey), DateCreated DESC, Id, UserDataKeyId) WHERE Type IN (8,5)"'
-require_line src/emby_fts_rewrite.c '    "  FROM MediaItems AS A INDEXED BY " EMBY_LATEST_MIXED_DCN_GK_INDEX_NAME " "'
-require_line src/emby_fts_rewrite.c '    "      FROM MediaItems AS B INDEXED BY " EMBY_LATEST_MIXED_GK_DC_INDEX_NAME " "'
 check_emby_readiness_index_definitions
 require_line src/plex_fts_rewrite.c '#define PLEX_TAG_INDEX_NAME "idx_dshadow_taggings_tag_id_metadata_item_id"'
 require_line src/plex_fts_rewrite.c '#define PLEX_ONDECK_INDEX_NAME "idx_dshadow_metadata_item_views_account_grandparent_guid"'
@@ -859,6 +1146,29 @@ awk '
   }
 ' src/rewrite_modes.h || fail 'rewrite mode catalogue cardinality, uniqueness, or eligibility invalid'
 
+for emby_contract_arity in \
+  'emby_build_pieces|4' \
+  'emby_match_episodes_latest|4' \
+  'emby_match_movies_latest|4' \
+  'emby_match_mixed_latest|4' \
+  'emby_find_latest_ancestor_slot|5' \
+  'emby_latest_limit_supported|2' \
+  'emby_parse_trailing_integer_or_parameter|4' \
+  'emby_latest_bind_slots_valid|5' \
+  'emby_accept_latest_candidate|2' \
+  'emby_projection_has_rejected_ident|2' \
+  'emby_projection_column_count|3' \
+  'emby_count_bytes|2' \
+  'emby_slow_rewrite_prepare|11'
+do
+  IFS='|' read -r emby_contract_function emby_contract_expected_arity <<EOF
+$emby_contract_arity
+EOF
+  require_active_function_arity src/emby_fts_rewrite.c \
+    "$emby_contract_function" "$emby_contract_expected_arity" \
+    "Emby Latest helper $emby_contract_function"
+done
+
 require_range_token_count src/plex_fts_rewrite.c \
   'static plex_match_result match_tag_membership_query(' \
   'static int plex_expect_bytes(' OBS_MODE_PLEX_TAGGINGS 2 \
@@ -912,50 +1222,66 @@ require_range_token_count src/emby_fts_rewrite.c \
   'static int latest_tail_has_guard(const char *zSql, size_t scan_len, const char *guard) {' \
   OBS_MODE_EMBY_SIMILAR 1 \
   'Emby similar producer manifest'
-require_range_token_count src/emby_fts_rewrite.c \
+require_active_range_token_count src/emby_fts_rewrite.c \
   'static emby_match_result emby_match_episodes_latest(' \
   'static emby_match_result emby_match_movies_latest(' \
-  OBS_MODE_EMBY_EPISODES_LATEST 11 \
+  OBS_MODE_EMBY_EPISODES_LATEST 12 \
   'Emby Episodes Latest producer manifest'
-require_range_order src/emby_fts_rewrite.c \
-  '    pieces[0].lit = EMBY_LATEST_TPL_0;' \
-  '    pieces[4].lit = EMBY_LATEST_TPL_4;' \
-  'Emby Episodes Latest runtime assembly first half' \
-  '    pieces[0].lit = EMBY_LATEST_TPL_0;' \
-  '    pieces[0].slot = &l1;' \
-  '    pieces[1].lit = EMBY_LATEST_TPL_1;' \
-  '    pieces[1].slot = &user_id;' \
-  '    pieces[2].lit = EMBY_LATEST_TPL_2;' \
-  '    pieces[2].slot = &l1;' \
-  '    pieces[3].lit = EMBY_LATEST_TPL_3;' \
-  '    pieces[3].slot = &user_id;'
-require_range_order src/emby_fts_rewrite.c \
-  '    pieces[4].lit = EMBY_LATEST_TPL_4;' \
-  '    candidate->mode = OBS_MODE_EMBY_EPISODES_LATEST;' \
-  'Emby Episodes Latest runtime assembly second half' \
-  '    pieces[4].lit = EMBY_LATEST_TPL_4;' \
-  '    pieces[4].slot = &limit_slot;' \
-  '    pieces[5].lit = EMBY_LATEST_TPL_5;' \
-  '    pieces[5].slot = &projection;' \
-  '    pieces[6].lit = EMBY_LATEST_TPL_6;' \
-  '    pieces[6].slot = &user_id;' \
-  '    pieces[7].lit = EMBY_LATEST_TPL_7;' \
-  '    pieces[7].slot = &limit_slot;'
-require_range_token_count src/emby_fts_rewrite.c \
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_episodes_latest(' \
   'static emby_match_result emby_match_movies_latest(' \
-  'static emby_match_result emby_match_mixed_latest(' OBS_MODE_EMBY_MOVIES_LATEST 11 \
+  'Emby Episodes Latest literal piece order' \
+  'EMBY_EPISODES_LATEST_LITERAL_TPL_0, &l1|EMBY_EPISODES_LATEST_LITERAL_TPL_1, &user_id|EMBY_EPISODES_LATEST_LITERAL_TPL_2, &limit_slot|EMBY_EPISODES_LATEST_LITERAL_TPL_3, &limit_slot|EMBY_EPISODES_LATEST_LITERAL_TPL_4, &limit_slot|EMBY_EPISODES_LATEST_LITERAL_TPL_5, &user_id|EMBY_EPISODES_LATEST_LITERAL_TPL_6, &limit_slot|EMBY_EPISODES_LATEST_LITERAL_TPL_7, &user_id|EMBY_EPISODES_LATEST_LITERAL_TPL_8, &limit_slot|EMBY_EPISODES_LATEST_LITERAL_TPL_9, &projection|EMBY_EPISODES_LATEST_LITERAL_TPL_10, &user_id|EMBY_EPISODES_LATEST_LITERAL_TPL_11, &limit_slot'
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_episodes_latest(' \
+  'static emby_match_result emby_match_movies_latest(' \
+  'Emby Episodes Latest bound piece order' \
+  'EMBY_EPISODES_LATEST_BOUND_TPL_0, &limit_slot|EMBY_EPISODES_LATEST_BOUND_TPL_1, &l1|EMBY_EPISODES_LATEST_BOUND_TPL_2, &user_id|EMBY_EPISODES_LATEST_BOUND_TPL_3, &user_id|EMBY_EPISODES_LATEST_BOUND_TPL_4, &user_id|EMBY_EPISODES_LATEST_BOUND_TPL_5, &projection|EMBY_EPISODES_LATEST_BOUND_TPL_6, &user_id|EMBY_EPISODES_LATEST_BOUND_TPL_7, &vendor_before_limit|EMBY_EPISODES_LATEST_BOUND_TPL_8, NULL'
+require_active_range_token_count src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_movies_latest(' \
+  'static emby_match_result emby_match_mixed_latest(' OBS_MODE_EMBY_MOVIES_LATEST 12 \
   'Emby movies Latest producer manifest'
-require_range_token_count src/emby_fts_rewrite.c \
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_movies_latest(' \
+  'static emby_match_result emby_match_mixed_latest(' \
+  'Emby movies Latest literal piece order' \
+  'EMBY_MOVIES_LATEST_LITERAL_TPL_0, &l1|EMBY_MOVIES_LATEST_LITERAL_TPL_1, &user_id|EMBY_MOVIES_LATEST_LITERAL_TPL_2, &limit_slot|EMBY_MOVIES_LATEST_LITERAL_TPL_3, &limit_slot|EMBY_MOVIES_LATEST_LITERAL_TPL_4, &limit_slot|EMBY_MOVIES_LATEST_LITERAL_TPL_5, &user_id|EMBY_MOVIES_LATEST_LITERAL_TPL_6, &limit_slot|EMBY_MOVIES_LATEST_LITERAL_TPL_7, &user_id|EMBY_MOVIES_LATEST_LITERAL_TPL_8, &limit_slot|EMBY_MOVIES_LATEST_LITERAL_TPL_9, &projection|EMBY_MOVIES_LATEST_LITERAL_TPL_10, &user_id|EMBY_MOVIES_LATEST_LITERAL_TPL_11, &limit_slot'
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_movies_latest(' \
+  'static emby_match_result emby_match_mixed_latest(' \
+  'Emby movies Latest bound piece order' \
+  'EMBY_MOVIES_LATEST_BOUND_TPL_0, &limit_slot|EMBY_MOVIES_LATEST_BOUND_TPL_1, &l1|EMBY_MOVIES_LATEST_BOUND_TPL_2, &user_id|EMBY_MOVIES_LATEST_BOUND_TPL_3, &user_id|EMBY_MOVIES_LATEST_BOUND_TPL_4, &user_id|EMBY_MOVIES_LATEST_BOUND_TPL_5, &projection|EMBY_MOVIES_LATEST_BOUND_TPL_6, &user_id|EMBY_MOVIES_LATEST_BOUND_TPL_7, &vendor_before_limit|EMBY_MOVIES_LATEST_BOUND_TPL_8, NULL'
+require_active_range_token_count src/emby_fts_rewrite.c \
   'static emby_match_result emby_match_mixed_latest(' \
   'static char *emby_build_rewritten_sql(' OBS_MODE_EMBY_MIXED_LATEST 11 \
   'Emby mixed Latest producer manifest'
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_mixed_latest(' \
+  'static char *emby_build_rewritten_sql(' \
+  'Emby mixed Latest literal piece order' \
+  'EMBY_MIXED_LATEST_LITERAL_TPL_0, &ancestors|EMBY_MIXED_LATEST_LITERAL_TPL_1, &user_id|EMBY_MIXED_LATEST_LITERAL_TPL_2, &limit_slot|EMBY_MIXED_LATEST_LITERAL_TPL_3, &limit_slot|EMBY_MIXED_LATEST_LITERAL_TPL_4, &limit_slot|EMBY_MIXED_LATEST_LITERAL_TPL_5, &user_id|EMBY_MIXED_LATEST_LITERAL_TPL_6, &limit_slot|EMBY_MIXED_LATEST_LITERAL_TPL_7, &user_id|EMBY_MIXED_LATEST_LITERAL_TPL_8, &limit_slot|EMBY_MIXED_LATEST_LITERAL_TPL_9, &projection|EMBY_MIXED_LATEST_LITERAL_TPL_10, &user_id|EMBY_MIXED_LATEST_LITERAL_TPL_11, &limit_slot'
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_mixed_latest(' \
+  'static char *emby_build_rewritten_sql(' \
+  'Emby mixed Latest user-bound piece order' \
+  'EMBY_MIXED_LATEST_USER_BOUND_TPL_0, &user_id|EMBY_MIXED_LATEST_USER_BOUND_TPL_1, &ancestors|EMBY_MIXED_LATEST_USER_BOUND_TPL_2, &limit_slot|EMBY_MIXED_LATEST_USER_BOUND_TPL_3, &limit_slot|EMBY_MIXED_LATEST_USER_BOUND_TPL_4, &limit_slot|EMBY_MIXED_LATEST_USER_BOUND_TPL_5, &limit_slot|EMBY_MIXED_LATEST_USER_BOUND_TPL_6, &limit_slot|EMBY_MIXED_LATEST_USER_BOUND_TPL_7, &projection|EMBY_MIXED_LATEST_USER_BOUND_TPL_8, &limit_slot'
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_mixed_latest(' \
+  'static char *emby_build_rewritten_sql(' \
+  'Emby mixed Latest limit-bound piece order' \
+  'EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_0, &user_id|EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_1, &limit_slot|EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_2, &ancestors|EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_3, &projection|EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_4, &vendor_before_limit|EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_5, NULL'
+require_active_range_order src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_mixed_latest(' \
+  'static char *emby_build_rewritten_sql(' \
+  'Emby mixed Latest both-bound piece order' \
+  'EMBY_MIXED_LATEST_BOTH_BOUND_TPL_0, &user_id|EMBY_MIXED_LATEST_BOTH_BOUND_TPL_1, &limit_slot|EMBY_MIXED_LATEST_BOTH_BOUND_TPL_2, &ancestors|EMBY_MIXED_LATEST_BOTH_BOUND_TPL_3, &projection|EMBY_MIXED_LATEST_BOTH_BOUND_TPL_4, &vendor_before_user|EMBY_MIXED_LATEST_BOTH_BOUND_TPL_5, &vendor_between_user_and_limit|EMBY_MIXED_LATEST_BOTH_BOUND_TPL_6, NULL'
 require_range_token_count src/emby_fts_rewrite.c \
   '__attribute__((visibility("hidden"))) int emby_fts_rewrite_prepare(' \
   __EOF__ OBS_MODE_EMBY_FTS 6 'Emby FTS producer and shadow logger manifest'
-plex_mode_token_count="$(grep -Eo 'OBS_MODE_PLEX_[A-Z_]+' src/plex_fts_rewrite.c | wc -l | tr -d ' ')"
-emby_mode_token_count="$(grep -Eo 'OBS_MODE_EMBY_[A-Z_]+' src/emby_fts_rewrite.c | wc -l | tr -d ' ')"
+plex_mode_token_count="$(c_active_source src/plex_fts_rewrite.c | grep -Eo 'OBS_MODE_PLEX_[A-Z_]+' | wc -l | tr -d ' ')"
+emby_mode_token_count="$(c_active_source src/emby_fts_rewrite.c | grep -Eo 'OBS_MODE_EMBY_[A-Z_]+' | wc -l | tr -d ' ')"
 assert_eq 'Plex producer token total' 13 "$plex_mode_token_count"
-assert_eq 'Emby producer token total' 62 "$emby_mode_token_count"
+assert_eq 'Emby producer token total' 64 "$emby_mode_token_count"
 
 raw_mode_wire_ere='"(fts[+]tag_type|guid[+]like-null|taggings[+]membership|ondeck|fts[+]membership|fanout[+]browse|fanout[+]favorites|fanout[+]links_search|fanout[+]people|fanout[+]resume|fanout[+]resume_simple|fanout[+]similar|dashboard[+]episodes_latest|dashboard[+]movies_latest|dashboard[+]mixed_latest)"'
 for file in \
@@ -1027,7 +1353,7 @@ require_line docs/runbooks/query-measure/families/emby-search.sh '  grep -Fx '\'
 require_line docs/runbooks/query-measure/families/emby-dashboard.sh '  grep -Fx '\''    X(EMBY_EPISODES_LATEST, "emby", "dashboard+episodes_latest", "emby_fts_rewrite", 1) \'\'' "${REPO_ROOT}/src/rewrite_modes.h" >/dev/null || die '\''Emby Episodes Latest mode catalogue contract drifted'\'''
 require_line docs/runbooks/query-measure/families/emby-dashboard.sh '  grep -Fx '\''    X(EMBY_MOVIES_LATEST, "emby", "dashboard+movies_latest", "emby_fts_rewrite", 1) \'\'' "${REPO_ROOT}/src/rewrite_modes.h" >/dev/null || die '\''Emby movies Latest mode catalogue contract drifted'\'''
 require_line docs/runbooks/query-measure/families/emby-dashboard.sh '  grep -Fx '\''    X(EMBY_MIXED_LATEST, "emby", "dashboard+mixed_latest", "emby_fts_rewrite", 1)'\'' "${REPO_ROOT}/src/rewrite_modes.h" >/dev/null || die '\''Emby mixed Latest mode catalogue contract drifted'\'''
-check_emby_dashboard_latest_sql_contract
+check_emby_dashboard_latest_sql_contracts
 reject_line docs/runbooks/query-measure/families/plex-guid-like.sh '  grep -F '\''#define PLEX_MODE_GUID_LIKE "guid+like-null"'\'' "$source" >/dev/null || die '\''Plex GUID LIKE mode source contract drifted'\'''
 reject_pattern docs/runbooks/query-measure/families/emby-fanout.sh 'for _mode in.*fanout[+]resume'
 reject_pattern docs/runbooks/query-measure/families/emby-search.sh 'for _mode in.*fanout[+]people'

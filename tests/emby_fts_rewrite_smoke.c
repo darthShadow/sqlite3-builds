@@ -36,9 +36,10 @@ enum direct_fault_mode {
     DIRECT_FAULT_CANDIDATE_ERROR,
     DIRECT_FAULT_CANDIDATE_ERROR_WITH_STMT,
     DIRECT_FAULT_CANDIDATE_WRONG_TAIL,
-    DIRECT_FAULT_MIXED_BIND_MISMATCH,
-    DIRECT_FAULT_MIXED_COLUMN_MISMATCH,
-    DIRECT_FAULT_MIXED_INDEX_MISMATCH
+    DIRECT_FAULT_LATEST_BIND_MISMATCH,
+    DIRECT_FAULT_LATEST_NAMED_BIND_MISMATCH,
+    DIRECT_FAULT_LATEST_COLUMN_MISMATCH,
+    DIRECT_FAULT_LATEST_INDEX_MISMATCH
 };
 
 static const char *direct_original_sql;
@@ -93,23 +94,34 @@ __attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(
     int prepare_nbyte = nByte;
     int rc;
     if (candidate) {
+        const char *date_index = strstr(
+            zSql, "idx_dshadow_emby_latest_mixed_dcn_gk"
+        ) ? "idx_dshadow_emby_latest_mixed_dcn_gk" : strstr(
+            zSql, "idx_dshadow_emby_latest_movies_dcn_puk"
+        ) ? "idx_dshadow_emby_latest_movies_dcn_puk"
+          : "idx_dshadow_emby_latest_episodes_dcn_gk";
+        const char *group_index = strstr(
+            zSql, "idx_dshadow_emby_latest_mixed_gk_dc"
+        ) ? "idx_dshadow_emby_latest_mixed_gk_dc" : strstr(
+            zSql, "idx_dshadow_emby_latest_movies_puk_dc_cover"
+        ) ? "idx_dshadow_emby_latest_movies_puk_dc_cover"
+          : "idx_dshadow_emby_latest_gk_dc";
         direct_candidate_calls++;
         direct_candidate_input_len = strlen(zSql);
-        direct_candidate_outer_index_count = direct_count_bytes(
-            zSql, "idx_dshadow_emby_latest_mixed_dcn_gk"
-        );
-        direct_candidate_inner_index_count = direct_count_bytes(
-            zSql, "idx_dshadow_emby_latest_mixed_gk_dc"
-        );
+        direct_candidate_outer_index_count = direct_count_bytes(zSql, date_index);
+        direct_candidate_inner_index_count = direct_count_bytes(zSql, group_index);
         if (direct_fault == DIRECT_FAULT_CANDIDATE_ERROR) {
             *ppStmt = NULL;
             if (pzTail) *pzTail = zSql;
             return SQLITE_ERROR;
         }
-        if (direct_fault == DIRECT_FAULT_MIXED_BIND_MISMATCH) {
+        if (direct_fault == DIRECT_FAULT_LATEST_BIND_MISMATCH) {
             prepare_sql = "SELECT ?";
             prepare_nbyte = -1;
-        } else if (direct_fault == DIRECT_FAULT_MIXED_COLUMN_MISMATCH) {
+        } else if (direct_fault == DIRECT_FAULT_LATEST_NAMED_BIND_MISMATCH) {
+            prepare_sql = "SELECT :named";
+            prepare_nbyte = -1;
+        } else if (direct_fault == DIRECT_FAULT_LATEST_COLUMN_MISMATCH) {
             prepare_sql = "SELECT 1";
             prepare_nbyte = -1;
         }
@@ -127,18 +139,24 @@ __attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(
     if (candidate && prepare_sql != zSql && rc == SQLITE_OK && pzTail) {
         *pzTail = zSql + strlen(zSql);
     }
-    if (candidate && direct_fault == DIRECT_FAULT_MIXED_INDEX_MISMATCH &&
+    if (candidate && direct_fault == DIRECT_FAULT_LATEST_INDEX_MISMATCH &&
         rc == SQLITE_OK) {
-        char *index_name = strstr(
-            (char *)zSql, "idx_dshadow_emby_latest_mixed_dcn_gk"
-        );
-        if (index_name) index_name[0] = 'X';
-        direct_candidate_outer_index_count = direct_count_bytes(
+        const char *date_index = strstr(
             zSql, "idx_dshadow_emby_latest_mixed_dcn_gk"
-        );
-        direct_candidate_inner_index_count = direct_count_bytes(
+        ) ? "idx_dshadow_emby_latest_mixed_dcn_gk" : strstr(
+            zSql, "idx_dshadow_emby_latest_movies_dcn_puk"
+        ) ? "idx_dshadow_emby_latest_movies_dcn_puk"
+          : "idx_dshadow_emby_latest_episodes_dcn_gk";
+        const char *group_index = strstr(
             zSql, "idx_dshadow_emby_latest_mixed_gk_dc"
-        );
+        ) ? "idx_dshadow_emby_latest_mixed_gk_dc" : strstr(
+            zSql, "idx_dshadow_emby_latest_movies_puk_dc_cover"
+        ) ? "idx_dshadow_emby_latest_movies_puk_dc_cover"
+          : "idx_dshadow_emby_latest_gk_dc";
+        char *index_name = strstr((char *)zSql, date_index);
+        if (index_name) index_name[0] = 'X';
+        direct_candidate_outer_index_count = direct_count_bytes(zSql, date_index);
+        direct_candidate_inner_index_count = direct_count_bytes(zSql, group_index);
     }
     if (candidate) {
         direct_candidate_had_stmt = ppStmt && *ppStmt != NULL;
@@ -273,6 +291,16 @@ typedef struct emby_auth_probe {
 typedef struct sqlite_master_auth_probe {
     int reads;
 } sqlite_master_auth_probe;
+
+typedef struct latest_read_probe {
+    int calls;
+} latest_read_probe;
+
+typedef struct latest_eqp_node {
+    int id;
+    int parent;
+    char detail[256];
+} latest_eqp_node;
 
 static void seed_movies_latest_rows(sqlite3 *db);
 static void seed_movies_latest_expanded_rows(sqlite3 *db);
@@ -589,6 +617,117 @@ static char *replace_once(const char *sql, const char *old, const char *new_text
     return out;
 }
 
+static char *replace_all(const char *sql, const char *old, const char *new_text) {
+    const char *p = sql;
+    const char *hit;
+    size_t old_len = strlen(old);
+    size_t new_len = strlen(new_text);
+    size_t count = 0;
+    size_t out_len;
+    char *out;
+    char *dst;
+
+    if (old_len == 0) failf("FATAL: replace_all empty old text");
+    while ((hit = strstr(p, old)) != NULL) {
+        count++;
+        p = hit + old_len;
+    }
+    if (count == 0) failf("FATAL: replace_all missing old=\"%s\"", old);
+    out_len = strlen(sql) - count * old_len + count * new_len;
+    out = (char *)malloc(out_len + 1);
+    if (!out) failf("FATAL: malloc failed");
+    p = sql;
+    dst = out;
+    while ((hit = strstr(p, old)) != NULL) {
+        size_t prefix = (size_t)(hit - p);
+        memcpy(dst, p, prefix);
+        dst += prefix;
+        memcpy(dst, new_text, new_len);
+        dst += new_len;
+        p = hit + old_len;
+    }
+    strcpy(dst, p);
+    return out;
+}
+
+static char *load_latest_fixture(const char *name) {
+    char path[256];
+    FILE *file;
+    long size;
+    size_t got;
+    char *sql;
+
+    snprintf(path, sizeof(path), "tests/fixtures/emby-fts-rewrite/%s", name);
+    file = fopen(path, "rb");
+    if (!file) failf("FATAL: cannot open fixture %s", path);
+    if (fseek(file, 0, SEEK_END) != 0) failf("FATAL: cannot seek fixture %s", path);
+    size = ftell(file);
+    if (size <= 0 || fseek(file, 0, SEEK_SET) != 0) {
+        failf("FATAL: invalid fixture %s", path);
+    }
+    sql = (char *)malloc((size_t)size + 1);
+    if (!sql) failf("FATAL: malloc failed");
+    got = fread(sql, 1, (size_t)size, file);
+    if (got != (size_t)size || fclose(file) != 0) {
+        failf("FATAL: cannot read fixture %s", path);
+    }
+    while (got > 0 && (sql[got - 1] == '\n' || sql[got - 1] == '\r')) got--;
+    sql[got] = 0;
+    return sql;
+}
+
+static const char *find_last_text(const char *text, const char *needle) {
+    const char *last = NULL;
+    const char *p = text;
+
+    while ((p = strstr(p, needle)) != NULL) {
+        last = p;
+        p++;
+    }
+    return last;
+}
+
+static char *replace_latest_vendor_prefix(
+    const char *fixture,
+    const char *source_prefix
+) {
+    static const char limit_expression[] =
+        "CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 0 "
+        "ELSE(SELECT row_limit FROM args)END";
+    const char *start = find_last_text(fixture, "with WithAncestors");
+    const char *end = find_last_text(fixture, limit_expression);
+    size_t prefix_len;
+    size_t source_len = strlen(source_prefix);
+    size_t suffix_len;
+    char *out;
+
+    if (!start || !end || end < start) {
+        failf("FATAL: bound Latest fixture vendor markers missing");
+    }
+    prefix_len = (size_t)(start - fixture);
+    suffix_len = strlen(end);
+    out = (char *)malloc(prefix_len + source_len + suffix_len + 1);
+    if (!out) failf("FATAL: malloc failed");
+    memcpy(out, fixture, prefix_len);
+    memcpy(out + prefix_len, source_prefix, source_len);
+    memcpy(out + prefix_len + source_len, end, suffix_len + 1);
+    return out;
+}
+
+static char *latest_source_before_limit(const char *source) {
+    const char *limit = find_last_text(source, "LIMIT ");
+    size_t len;
+    char *prefix;
+
+    if (!limit) failf("FATAL: Latest source LIMIT missing");
+    len = (size_t)(limit + strlen("LIMIT ") - source);
+    prefix = (char *)malloc(len + 1);
+    if (!prefix) failf("FATAL: malloc failed");
+    memcpy(prefix, source, len);
+    prefix[len] = 0;
+    return prefix;
+}
+
 static char *make_ancestor_exists_splice(const char *l1) {
     return xasprintf(
         "EXISTS (SELECT 1 FROM AncestorIds2 WHERE AncestorIds2.itemid = A.Id AND AncestorIds2.AncestorId in (%s))",
@@ -806,32 +945,81 @@ static char *make_movies_latest_sql(int played_guard, const char *ancestor_ids,
     );
 }
 
+static void replace_owned(char **text, const char *old, const char *new_text) {
+    char *next = replace_all(*text, old, new_text);
+    free(*text);
+    *text = next;
+}
+
+static void replace_latest_literal_limit(
+    char **text,
+    const char *representative,
+    const char *limit
+) {
+    char *old_limit = xasprintf("LIMIT %s", representative);
+    char *new_limit = xasprintf("LIMIT %s", limit);
+    char *old_compare = xasprintf(">=%s", representative);
+    char *new_compare = xasprintf(">=%s", limit);
+
+    replace_owned(text, old_limit, new_limit);
+    replace_owned(text, old_compare, new_compare);
+    free(old_limit);
+    free(new_limit);
+    free(old_compare);
+    free(new_compare);
+}
+
+static void replace_latest_common_slots(
+    char **text,
+    const char *ancestors,
+    const char *user_id,
+    const char *projection
+) {
+    char *user = xasprintf("UserId=%s", user_id);
+
+    replace_owned(text, "100,200", ancestors);
+    replace_owned(text, "UserId=12", user);
+    if (projection) {
+        char *select = xasprintf("SELECT %sFROM ranked", projection);
+        char *next = replace_once(*text, "SELECT A.Id FROM ranked", select);
+        free(*text);
+        *text = next;
+        free(select);
+    }
+    free(user);
+}
+
 static char *make_movies_latest_expected_projection(
     const char *ancestor_ids,
     const char *projection,
     const char *user_id,
     const char *limit
 ) {
-    return xasprintf(
-        "WITH ranked(id, dc, puk) AS MATERIALIZED ("
-        "  SELECT A.Id, A.DateCreated, A.PresentationUniqueKey "
-        "  FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_movies_dcn_puk "
-        "  WHERE A.Type = 5 "
-        "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (%s) ) "
-        "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = %s AND U0.played <> 0 ) "
-        "AND NOT EXISTS (      SELECT 1 "
-        "      FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_movies_puk_dc_cover "
-        "      WHERE B.Type = 5 AND B.PresentationUniqueKey IS A.PresentationUniqueKey "
-        "AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) "
-        "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (%s) ) "
-        "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = %s AND UB.played <> 0 ) ) "
-        "ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, A.PresentationUniqueKey ASC LIMIT %s ) "
-        "SELECT %s"
-        "FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id LEFT JOIN UserDatas "
-        "ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = %s "
-        "ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.puk ASC LIMIT %s",
-        ancestor_ids, user_id, ancestor_ids, user_id, limit, projection, user_id, limit
-    );
+    char *expected;
+
+    if (strcmp(limit, "?") == 0) {
+        char *source = make_movies_latest_sql_form(
+            1, ancestor_ids, 0, projection, user_id, limit
+        );
+        char *source_prefix = latest_source_before_limit(source);
+        char *fixture = load_latest_fixture(
+            "latest-movies-three-step-bound.sql"
+        );
+
+        replace_latest_common_slots(
+            &fixture, ancestor_ids, user_id, projection
+        );
+        expected = replace_latest_vendor_prefix(fixture, source_prefix);
+        free(fixture);
+        free(source_prefix);
+        free(source);
+        return expected;
+    }
+
+    expected = load_latest_fixture("latest-movies-three-step-literal.sql");
+    replace_latest_common_slots(&expected, ancestor_ids, user_id, projection);
+    replace_latest_literal_limit(&expected, "16", limit);
+    return expected;
 }
 
 static char *make_movies_latest_expected(const char *ancestor_ids,
@@ -845,49 +1033,56 @@ static char *make_latest_sql_form(
     const char *projection,
     const char *ancestor_ids,
     int scalar_ancestor,
+    const char *user_id,
     const char *limit
 ) {
     return xasprintf(
-        "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId%s%s%s )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=42 "
+        "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId%s%s%s )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s "
         "where A.Type=8 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT %s",
         scalar_ancestor ? "=" : " in (", ancestor_ids, scalar_ancestor ? "" : ")",
-        projection, limit
+        projection, user_id, limit
     );
 }
 
 static char *make_latest_sql(const char *projection, const char *limit) {
-    return make_latest_sql_form(projection, "100", 0, limit);
+    return make_latest_sql_form(projection, "100", 0, "12", limit);
 }
 
 static char *make_latest_expected_form(
     const char *projection,
     const char *ancestor_ids,
+    const char *user_id,
     const char *limit
 ) {
-    return xasprintf(
-        "WITH ranked(id, dc, gk) AS MATERIALIZED ("
-        "  SELECT A.Id, A.DateCreated, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-        "  FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_episodes_dcn_gk "
-        "  WHERE A.Type = 8 "
-        "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (%s) ) "
-        "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = 42 AND U0.played <> 0 ) "
-        "AND NOT EXISTS (      SELECT 1 "
-        "      FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_gk_dc "
-        "      WHERE B.Type = 8 AND coalesce(B.SeriesPresentationUniqueKey, B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-        "AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) "
-        "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (%s) ) "
-        "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = 42 AND UB.played <> 0 ) ) "
-        "ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ASC LIMIT %s ) "
-        "SELECT %s"
-        "FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id LEFT JOIN UserDatas "
-        "ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = 42 "
-        "ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.gk ASC LIMIT %s",
-        ancestor_ids, ancestor_ids, limit, projection, limit
-    );
+    char *expected;
+
+    if (strcmp(limit, "?") == 0) {
+        char *source = make_latest_sql_form(
+            projection, ancestor_ids, 0, user_id, limit
+        );
+        char *source_prefix = latest_source_before_limit(source);
+        char *fixture = load_latest_fixture(
+            "latest-episodes-three-step-bound.sql"
+        );
+
+        replace_latest_common_slots(
+            &fixture, ancestor_ids, user_id, projection
+        );
+        expected = replace_latest_vendor_prefix(fixture, source_prefix);
+        free(fixture);
+        free(source_prefix);
+        free(source);
+        return expected;
+    }
+
+    expected = load_latest_fixture("latest-episodes-three-step-literal.sql");
+    replace_latest_common_slots(&expected, ancestor_ids, user_id, projection);
+    replace_latest_literal_limit(&expected, "16", limit);
+    return expected;
 }
 
 static char *make_latest_expected(const char *projection, const char *limit) {
-    return make_latest_expected_form(projection, "100", limit);
+    return make_latest_expected_form(projection, "100", "12", limit);
 }
 
 static char *make_mixed_latest_sql_form(
@@ -912,27 +1107,71 @@ static char *make_mixed_latest_expected_form(
     const char *user_id,
     const char *limit
 ) {
-    return xasprintf(
-        "WITH mixed_latest_args(user_id, row_limit) AS MATERIALIZED ( VALUES (%s, %s) ), "
-        "ranked(id, dc, gk) AS MATERIALIZED ("
-        "  SELECT A.Id, A.DateCreated, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-        "  FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk "
-        "  CROSS JOIN mixed_latest_args AS Args "
-        "  WHERE A.Type IN (8,5) AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (%s) ) "
-        "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = Args.user_id AND U0.played <> 0 ) "
-        "AND NOT EXISTS (      SELECT 1 "
-        "      FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc "
-        "      WHERE B.Type IN (8,5) AND coalesce(B.SeriesPresentationUniqueKey, B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-        "AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) "
-        "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (%s) ) "
-        "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = Args.user_id AND UB.played <> 0 ) ) "
-        "ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ASC LIMIT (SELECT row_limit FROM mixed_latest_args) ) "
-        "SELECT %s"
-        "FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id CROSS JOIN mixed_latest_args AS Args LEFT JOIN UserDatas "
-        "ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = Args.user_id "
-        "ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.gk ASC LIMIT (SELECT row_limit FROM mixed_latest_args)",
-        user_id, limit, ancestors, ancestors, EMBY_MIXED_LATEST_PROJECTION
-    );
+    int user_bound = strcmp(user_id, "?") == 0;
+    int limit_bound = strcmp(limit, "?") == 0;
+    char *expected;
+
+    if (!user_bound && !limit_bound) {
+        expected = load_latest_fixture(
+            "latest-mixed-three-step-literal.sql"
+        );
+        replace_latest_common_slots(&expected, ancestors, user_id, NULL);
+        replace_latest_literal_limit(&expected, "3", limit);
+        return expected;
+    }
+    if (user_bound && !limit_bound) {
+        expected = load_latest_fixture(
+            "latest-mixed-three-step-user-bound.sql"
+        );
+        replace_owned(&expected, "100,200", ancestors);
+        replace_latest_literal_limit(&expected, "3", limit);
+        return expected;
+    }
+
+    if (!user_bound) {
+        char *args_old = xasprintf("VALUES(12,?)");
+        char *args_new = xasprintf("VALUES(%s,?)", user_id);
+        char *source = make_mixed_latest_sql_form(
+            ancestors, user_id, limit
+        );
+        char *source_prefix = latest_source_before_limit(source);
+        char *fixture = load_latest_fixture(
+            "latest-mixed-three-step-limit-bound.sql"
+        );
+
+        replace_owned(&fixture, args_old, args_new);
+        replace_owned(&fixture, "100,200", ancestors);
+        expected = replace_latest_vendor_prefix(fixture, source_prefix);
+        free(args_old);
+        free(args_new);
+        free(source);
+        free(source_prefix);
+        free(fixture);
+        return expected;
+    }
+
+    {
+        char *source = make_mixed_latest_sql_form(
+            ancestors, user_id, limit
+        );
+        char *source_prefix = latest_source_before_limit(source);
+        char *vendor_prefix = replace_once(
+            source_prefix,
+            "UserDatas.UserId=?",
+            "UserDatas.UserId=(SELECT user_id FROM args)"
+        );
+        char *fixture = load_latest_fixture(
+            "latest-mixed-three-step-both-bound.sql"
+        );
+
+        replace_owned(&fixture, "100,200", ancestors);
+        expected = replace_latest_vendor_prefix(fixture, vendor_prefix);
+        free(source);
+        free(source_prefix);
+        free(vendor_prefix);
+        free(fixture);
+        return expected;
+    }
 }
 
 static char *make_mixed_latest_expected(const char *user_id, const char *limit) {
@@ -1044,8 +1283,13 @@ static void expect_mixed_latest_sql(
     require_int(label, count_occurrences(
         sqlite3_sql(stmt), "INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc"
     ), 1);
-    require_absent(label, sqlite3_sql(stmt), " Group by ");
-    require_absent(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
+    if (limit_bound) {
+        require_contains(label, sqlite3_sql(stmt), "UNION ALL SELECT * FROM(");
+        require_contains(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
+    } else {
+        require_absent(label, sqlite3_sql(stmt), " Group by ");
+        require_absent(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
+    }
     for (i = 1; i <= expected_binds; i++) {
         if (sqlite3_bind_parameter_name(stmt, i) != NULL) {
             failf("FAIL [%s/bind-name-%d]: expected anonymous parameter actual=%s",
@@ -1442,7 +1686,10 @@ static typed_rows collect_typed_rows(sqlite3 *db, const char *label,
 }
 
 typedef enum mixed_limit_bind_case {
-    MIXED_LIMIT_ZERO = 0,
+    MIXED_LIMIT_ONE = 0,
+    MIXED_LIMIT_THIRTY_TWO,
+    MIXED_LIMIT_THIRTY_THREE,
+    MIXED_LIMIT_ZERO,
     MIXED_LIMIT_NEGATIVE,
     MIXED_LIMIT_NULL,
     MIXED_LIMIT_TEXT_THREE,
@@ -1469,6 +1716,15 @@ static typed_rows collect_bound_mixed_rows(
     require_int(label, sqlite3_bind_parameter_count(stmt), 2);
     require_int(label, sqlite3_bind_int(stmt, 1, 42), SQLITE_OK);
     switch (limit_case) {
+        case MIXED_LIMIT_ONE:
+            rc = sqlite3_bind_int(stmt, 2, 1);
+            break;
+        case MIXED_LIMIT_THIRTY_TWO:
+            rc = sqlite3_bind_int(stmt, 2, 32);
+            break;
+        case MIXED_LIMIT_THIRTY_THREE:
+            rc = sqlite3_bind_int(stmt, 2, 33);
+            break;
         case MIXED_LIMIT_ZERO:
             rc = sqlite3_bind_int(stmt, 2, 0);
             break;
@@ -1516,6 +1772,58 @@ static typed_rows collect_bound_mixed_rows(
     typed_rows_appendf(&out, "C%d;N%d;RC%d;", out.columns, out.rows, rc);
     typed_rows_append(&out, body.bytes ? body.bytes : (const unsigned char *)"", body.len);
     free(body.bytes);
+    return out;
+}
+
+static typed_rows collect_bound_latest_ids(
+    sqlite3 *db,
+    const char *label,
+    const char *sql,
+    const char *want_sql,
+    mixed_limit_bind_case limit_case,
+    int *step_result
+) {
+    typed_rows out = {0};
+    const char *tail = NULL;
+    sqlite3_stmt *stmt = contract_prepare_v2(db, label, sql, &tail);
+    int rc;
+
+    require_str_eq(label, sqlite3_sql(stmt), want_sql);
+    require_int(label, tail == sql + strlen(sql), 1);
+    require_int(label, sqlite3_bind_parameter_count(stmt), 1);
+    if (sqlite3_bind_parameter_name(stmt, 1) != NULL) {
+        failf("FAIL [%s/bind-name]: expected anonymous parameter", label);
+    }
+    switch (limit_case) {
+        case MIXED_LIMIT_ONE: rc = sqlite3_bind_int(stmt, 1, 1); break;
+        case MIXED_LIMIT_THIRTY_TWO: rc = sqlite3_bind_int(stmt, 1, 32); break;
+        case MIXED_LIMIT_THIRTY_THREE: rc = sqlite3_bind_int(stmt, 1, 33); break;
+        case MIXED_LIMIT_ZERO: rc = sqlite3_bind_int(stmt, 1, 0); break;
+        case MIXED_LIMIT_NEGATIVE: rc = sqlite3_bind_int(stmt, 1, -1); break;
+        case MIXED_LIMIT_NULL: rc = sqlite3_bind_null(stmt, 1); break;
+        case MIXED_LIMIT_TEXT_THREE:
+            rc = sqlite3_bind_text(stmt, 1, "3", -1, SQLITE_STATIC);
+            break;
+        default:
+            rc = sqlite3_bind_text(stmt, 1, "garbage", -1, SQLITE_STATIC);
+            break;
+    }
+    require_int(label, rc, SQLITE_OK);
+    out.columns = sqlite3_column_count(stmt);
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        typed_rows_appendf(
+            &out, "I:%lld;", (long long)sqlite3_column_int64(stmt, 0)
+        );
+        out.rows++;
+    }
+    *step_result = rc;
+    if (rc != SQLITE_DONE) {
+        typed_rows_appendf(&out, "E:%d:%s;", rc, sqlite3_errmsg(db));
+    }
+    if (out.bytes == NULL) {
+        typed_rows_append(&out, (const unsigned char *)"", 0);
+    }
+    require_int(label, sqlite3_finalize(stmt), rc == SQLITE_DONE ? SQLITE_OK : rc);
     return out;
 }
 
@@ -2052,10 +2360,10 @@ static void require_episodes_latest_semantics(sqlite3 *vendor_db, sqlite3 *candi
         9401, 9403, 9404, 9407, 9411, 9412, 9413, 9418, 9416, 9408
     };
     char *raw = make_latest_sql_form(
-        EMBY_EPISODES_LATEST_SEMANTIC_PROJECTION, "303", 0, "20"
+        EMBY_EPISODES_LATEST_SEMANTIC_PROJECTION, "303", 0, "42", "20"
     );
     char *expected = make_latest_expected_form(
-        EMBY_EPISODES_LATEST_SEMANTIC_PROJECTION, "303", "20"
+        EMBY_EPISODES_LATEST_SEMANTIC_PROJECTION, "303", "42", "20"
     );
     const char *tail = NULL;
     sqlite3_stmt *stmt;
@@ -2140,6 +2448,413 @@ static int query_int(sqlite3 *db, const char *label, const char *sql) {
     require_int(label, sqlite3_step(stmt), SQLITE_DONE);
     require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
     return value;
+}
+
+static int latest_eqp_descends_from(
+    const latest_eqp_node *nodes,
+    size_t count,
+    size_t node_index,
+    int ancestor_id
+) {
+    int parent = nodes[node_index].parent;
+    size_t depth;
+
+    for (depth = 0; depth < count; depth++) {
+        size_t i;
+        if (parent == ancestor_id) return 1;
+        for (i = 0; i < count; i++) {
+            if (nodes[i].id == parent) {
+                parent = nodes[i].parent;
+                break;
+            }
+        }
+        if (i == count) return 0;
+    }
+    return 0;
+}
+
+static int latest_eqp_sorter_scopes_valid(
+    const latest_eqp_node *nodes,
+    size_t count,
+    int movies
+) {
+    int head2_id = -1;
+    int seek_root_id = -1;
+    int last_term_count = 0;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        if (strstr(nodes[i].detail, "CO-ROUTINE head2") != NULL ||
+            strstr(nodes[i].detail, "MATERIALIZE head2") != NULL) {
+            if (head2_id != -1) return 0;
+            head2_id = nodes[i].id;
+        }
+        if (strstr(nodes[i].detail, "SEARCH B USING ") != NULL) {
+            if (seek_root_id != -1 && seek_root_id != nodes[i].parent) return 0;
+            seek_root_id = nodes[i].parent;
+        }
+    }
+    if (head2_id == -1 || seek_root_id == -1) return 0;
+
+    for (i = 0; i < count; i++) {
+        if (strcmp(nodes[i].detail, "USE TEMP B-TREE FOR ORDER BY") == 0 &&
+            (latest_eqp_descends_from(nodes, count, i, head2_id) ||
+             latest_eqp_descends_from(nodes, count, i, seek_root_id))) {
+            return 0;
+        }
+        if (strcmp(
+                nodes[i].detail,
+                "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+            ) == 0) {
+            last_term_count++;
+            if (!latest_eqp_descends_from(nodes, count, i, seek_root_id)) {
+                return 0;
+            }
+        }
+    }
+    return movies ? last_term_count == 1 : last_term_count == 0;
+}
+
+static void require_latest_eqp_scope_canaries(void) {
+    latest_eqp_node valid[] = {
+        {1, 0, "CO-ROUTINE head2"},
+        {2, 1, "SCAN walk-order-index"},
+        {3, 0, "USE TEMP B-TREE FOR ORDER BY"},
+        {4, 0, "CORRELATED SCALAR SUBQUERY"},
+        {5, 4, "SEARCH B USING seek-index"},
+        {6, 4, "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"},
+        {7, 0, "USE TEMP B-TREE FOR ORDER BY"}
+    };
+    latest_eqp_node walk_sorter[sizeof(valid) / sizeof(valid[0])];
+    latest_eqp_node seek_sorter[sizeof(valid) / sizeof(valid[0])];
+    size_t count = sizeof(valid) / sizeof(valid[0]);
+
+    require_int(
+        "latest-eqp-scope-canary/valid",
+        latest_eqp_sorter_scopes_valid(valid, count, 1), 1
+    );
+    memcpy(walk_sorter, valid, sizeof(valid));
+    walk_sorter[2].parent = 1;
+    require_int(
+        "latest-eqp-scope-canary/walk-sorter",
+        latest_eqp_sorter_scopes_valid(walk_sorter, count, 1), 0
+    );
+    memcpy(seek_sorter, valid, sizeof(valid));
+    seek_sorter[2].parent = 4;
+    require_int(
+        "latest-eqp-scope-canary/seek-sorter",
+        latest_eqp_sorter_scopes_valid(seek_sorter, count, 1), 0
+    );
+}
+
+static void require_latest_eqp(
+    sqlite3 *db,
+    const char *label,
+    const char *candidate_sql,
+    const char *date_index,
+    const char *group_index,
+    int movies
+) {
+    char *sql = xasprintf("EXPLAIN QUERY PLAN %s", candidate_sql);
+    sqlite3_stmt *stmt = NULL;
+    typed_rows details = {0};
+    latest_eqp_node nodes[256];
+    size_t node_count = 0;
+    int rc;
+
+    require_int(label, sqlite3_prepare_v2(db, sql, -1, &stmt, NULL), SQLITE_OK);
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const unsigned char *detail = sqlite3_column_text(stmt, 3);
+        if (detail) {
+            size_t detail_len = strlen((const char *)detail);
+            if (node_count == sizeof(nodes) / sizeof(nodes[0]) ||
+                detail_len >= sizeof(nodes[0].detail)) {
+                failf("FAIL [%s/structured-plan-capacity]", label);
+            }
+            nodes[node_count].id = sqlite3_column_int(stmt, 0);
+            nodes[node_count].parent = sqlite3_column_int(stmt, 1);
+            memcpy(nodes[node_count].detail, detail, detail_len + 1);
+            node_count++;
+            typed_rows_append(&details, detail, strlen((const char *)detail));
+            typed_rows_append(&details, "\n", 1);
+        }
+    }
+    require_int(label, rc, SQLITE_DONE);
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+    require_contains(label, (const char *)details.bytes, "idxAncestorIds2_1");
+    require_contains(label, (const char *)details.bytes, date_index);
+    require_contains(label, (const char *)details.bytes, group_index);
+    require_contains(label, (const char *)details.bytes, "SCAN R");
+    require_contains(label, (const char *)details.bytes, "SEARCH A USING INTEGER PRIMARY KEY");
+    require_absent(label, (const char *)details.bytes, "AUTOMATIC");
+    require_int(
+        label,
+        count_occurrences(
+            (const char *)details.bytes, "USE TEMP B-TREE FOR DISTINCT"
+        ),
+        1
+    );
+    if (movies) {
+        require_int(
+            label,
+            count_occurrences(
+                (const char *)details.bytes,
+                "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+            ),
+            1
+        );
+    } else {
+        require_absent(
+            label, (const char *)details.bytes,
+            "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+        );
+    }
+    require_int(
+        label,
+        latest_eqp_sorter_scopes_valid(nodes, node_count, movies),
+        1
+    );
+    free(details.bytes);
+    free(sql);
+}
+
+static void latest_read_probe_fn(
+    sqlite3_context *context,
+    int argc,
+    sqlite3_value **argv
+) {
+    latest_read_probe *probe = (latest_read_probe *)sqlite3_user_data(context);
+
+    require_int("latest-read-probe/argc", argc, 1);
+    probe->calls++;
+    sqlite3_result_value(context, argv[0]);
+}
+
+static void setup_latest_read_probe(
+    sqlite3 *db,
+    latest_read_probe *probe,
+    const char *label
+) {
+    char step_label[128];
+
+    snprintf(step_label, sizeof(step_label), "%s/register", label);
+    require_int(
+        step_label,
+        sqlite3_create_function_v2(
+            db, "latest_read_probe", 1,
+            SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_INNOCUOUS,
+            probe, latest_read_probe_fn, NULL, NULL, NULL
+        ),
+        SQLITE_OK
+    );
+    snprintf(step_label, sizeof(step_label), "%s/schema", label);
+    exec_sql(
+        db, step_label,
+        "ALTER TABLE UserDatas RENAME TO UserDatasProbeSource;"
+        "CREATE TABLE UserDatas("
+        "UserDataKeyId INTEGER,UserId INTEGER,IsFavorite INTEGER,"
+        "PlayedSeed INTEGER,"
+        "Played INTEGER GENERATED ALWAYS AS(latest_read_probe(PlayedSeed)) VIRTUAL,"
+        "PlaybackPositionTicks INTEGER,AudioStreamIndex INTEGER,"
+        "SubtitleStreamIndex INTEGER,HideFromResume INTEGER,"
+        "LastPlayedDateInt INTEGER,"
+        "PRIMARY KEY(UserDataKeyId,UserId))WITHOUT ROWID;"
+        "INSERT INTO UserDatas("
+        "UserDataKeyId,UserId,IsFavorite,PlayedSeed,PlaybackPositionTicks,"
+        "AudioStreamIndex,SubtitleStreamIndex,HideFromResume,LastPlayedDateInt)"
+        "SELECT UserDataKeyId,UserId,IsFavorite,Played,PlaybackPositionTicks,"
+        "AudioStreamIndex,SubtitleStreamIndex,HideFromResume,LastPlayedDateInt "
+        "FROM UserDatasProbeSource;"
+        "WITH RECURSIVE n(x)AS(VALUES(1)UNION ALL SELECT x+1 FROM n WHERE x<50000)"
+        "INSERT INTO MediaItems("
+        "Id,Type,Name,DateCreated,SeriesPresentationUniqueKey,"
+        "PresentationUniqueKey,UserDataKeyId)"
+        "SELECT 100000+x,CASE WHEN x%2=0 THEN 8 ELSE 5 END,"
+        "printf('probe-%d',x),1000000-x,'probe-group',"
+        "'probe-presentation',100000+x FROM n;"
+        "WITH RECURSIVE n(x)AS(VALUES(1)UNION ALL SELECT x+1 FROM n WHERE x<50000)"
+        "INSERT INTO AncestorIds2(itemid,AncestorId,Distance)"
+        "SELECT 100000+x,100,0 FROM n;"
+        "WITH RECURSIVE n(x)AS(VALUES(1)UNION ALL SELECT x+1 FROM n WHERE x<50000)"
+        "INSERT INTO UserDatas(UserDataKeyId,UserId,IsFavorite,PlayedSeed,"
+        "PlaybackPositionTicks,AudioStreamIndex,SubtitleStreamIndex,"
+        "HideFromResume,LastPlayedDateInt)"
+        "SELECT 100000+x,42,0,0,0,0,0,0,0 FROM n;"
+    );
+    probe->calls = 0;
+    snprintf(step_label, sizeof(step_label), "%s/liveness-value", label);
+    require_int(
+        step_label,
+        query_int(
+            db, step_label,
+            "SELECT sum(Played) FROM UserDatas WHERE UserId=42 "
+            "AND UserDataKeyId BETWEEN 100001 AND 150000"
+        ),
+        0
+    );
+    snprintf(step_label, sizeof(step_label), "%s/liveness-calls", label);
+    require_int(step_label, probe->calls, 50000);
+    probe->calls = 0;
+}
+
+static void require_latest_false_guard_isolation(
+    sqlite3 *vendor_db,
+    sqlite3 *candidate_db
+) {
+    static const mixed_limit_bind_case false_guards[] = {
+        MIXED_LIMIT_THIRTY_THREE,
+        MIXED_LIMIT_ZERO,
+        MIXED_LIMIT_NEGATIVE,
+        MIXED_LIMIT_NULL
+    };
+    static const char *const guard_names[] = {"33", "0", "negative", "null"};
+    latest_read_probe vendor_probe = {0};
+    latest_read_probe candidate_probe = {0};
+    size_t i;
+    int family;
+
+    setup_latest_read_probe(vendor_db, &vendor_probe, "false-guard/vendor-probe");
+    setup_latest_read_probe(
+        candidate_db, &candidate_probe, "false-guard/candidate-probe"
+    );
+
+    for (i = 0; i < sizeof(false_guards) / sizeof(false_guards[0]); i++) {
+        char vendor_label[128];
+        char candidate_label[128];
+        char count_label[128];
+        int vendor_rc;
+        int candidate_rc;
+        int vendor_calls;
+        typed_rows vendor_rows;
+        typed_rows candidate_rows;
+        char *raw = make_mixed_latest_sql("?", "?");
+        char *expected = make_mixed_latest_expected("?", "?");
+
+        snprintf(vendor_label, sizeof(vendor_label),
+                 "false-guard/mixed/%s/vendor", guard_names[i]);
+        snprintf(candidate_label, sizeof(candidate_label),
+                 "false-guard/mixed/%s/candidate", guard_names[i]);
+        vendor_probe.calls = 0;
+        vendor_rows = collect_bound_mixed_rows(
+            vendor_db, vendor_label, raw, raw, false_guards[i], &vendor_rc
+        );
+        vendor_calls = vendor_probe.calls;
+        candidate_probe.calls = 0;
+        candidate_rows = collect_bound_mixed_rows(
+            candidate_db, candidate_label, raw, expected,
+            false_guards[i], &candidate_rc
+        );
+        require_int(candidate_label, candidate_rc, vendor_rc);
+        require_ordered_full_row_identity(
+            candidate_label, &vendor_rows, &candidate_rows
+        );
+        snprintf(count_label, sizeof(count_label),
+                 "false-guard/mixed/%s/read-count", guard_names[i]);
+        require_int(count_label, candidate_probe.calls, vendor_calls);
+        free_typed_rows(&vendor_rows);
+        free_typed_rows(&candidate_rows);
+        free(raw);
+        free(expected);
+    }
+
+    for (family = 0; family < 2; family++) {
+        const char *family_name = family == 0 ? "episodes" : "movies";
+        char *raw = family == 0
+            ? make_latest_sql_form("A.Id ", "100", 0, "42", "?")
+            : make_movies_latest_sql_form(1, "100", 0, "A.Id ", "42", "?");
+        char *expected = family == 0
+            ? make_latest_expected_form("A.Id ", "100", "42", "?")
+            : make_movies_latest_expected_projection("100", "A.Id ", "42", "?");
+
+        for (i = 0; i < sizeof(false_guards) / sizeof(false_guards[0]); i++) {
+            char vendor_label[128];
+            char candidate_label[128];
+            char count_label[128];
+            int vendor_rc;
+            int candidate_rc;
+            int vendor_calls;
+            typed_rows vendor_rows;
+            typed_rows candidate_rows;
+
+            snprintf(vendor_label, sizeof(vendor_label),
+                     "false-guard/%s/%s/vendor", family_name, guard_names[i]);
+            snprintf(candidate_label, sizeof(candidate_label),
+                     "false-guard/%s/%s/candidate", family_name, guard_names[i]);
+            vendor_probe.calls = 0;
+            vendor_rows = collect_bound_latest_ids(
+                vendor_db, vendor_label, raw, raw, false_guards[i], &vendor_rc
+            );
+            vendor_calls = vendor_probe.calls;
+            candidate_probe.calls = 0;
+            candidate_rows = collect_bound_latest_ids(
+                candidate_db, candidate_label, raw, expected,
+                false_guards[i], &candidate_rc
+            );
+            require_int(candidate_label, candidate_rc, vendor_rc);
+            require_ordered_full_row_identity(
+                candidate_label, &vendor_rows, &candidate_rows
+            );
+            snprintf(count_label, sizeof(count_label),
+                     "false-guard/%s/%s/read-count",
+                     family_name, guard_names[i]);
+            require_int(count_label, candidate_probe.calls, vendor_calls);
+            free_typed_rows(&vendor_rows);
+            free_typed_rows(&candidate_rows);
+        }
+        free(raw);
+        free(expected);
+    }
+
+    {
+        static const char guard[] =
+            "(SELECT use_rewrite FROM args)IS TRUE";
+        char *raw = make_latest_sql_form("A.Id ", "100", 0, "42", "?");
+        char *expected = make_latest_expected_form("A.Id ", "100", "42", "?");
+        const char *vendor_arm = strstr(expected, "UNION ALL");
+        size_t prefix_len;
+        char *prefix;
+        char *forced_prefix;
+        char *mutated;
+        int vendor_rc;
+        int mutated_rc;
+        int vendor_calls;
+        typed_rows vendor_rows;
+        typed_rows mutated_rows;
+
+        if (!vendor_arm) failf("FATAL: false-guard mutation missing vendor arm");
+        prefix_len = (size_t)(vendor_arm - expected);
+        prefix = (char *)malloc(prefix_len + 1);
+        if (!prefix) failf("FATAL: malloc failed");
+        memcpy(prefix, expected, prefix_len);
+        prefix[prefix_len] = 0;
+        forced_prefix = replace_all(prefix, guard, "TRUE");
+        mutated = xasprintf("%s%s", forced_prefix, vendor_arm);
+
+        vendor_probe.calls = 0;
+        vendor_rows = collect_bound_latest_ids(
+            vendor_db, "false-guard/mutation/vendor", raw, raw,
+            MIXED_LIMIT_THIRTY_THREE, &vendor_rc
+        );
+        vendor_calls = vendor_probe.calls;
+        candidate_probe.calls = 0;
+        mutated_rows = collect_bound_latest_ids(
+            candidate_db, "false-guard/mutation/candidate", mutated, mutated,
+            MIXED_LIMIT_THIRTY_THREE, &mutated_rc
+        );
+        require_int("false-guard/mutation/vendor-rc", vendor_rc, SQLITE_DONE);
+        require_int("false-guard/mutation/candidate-rc", mutated_rc, SQLITE_DONE);
+        require_int(
+            "false-guard/mutation-added-reads",
+            candidate_probe.calls > vendor_calls, 1
+        );
+        free_typed_rows(&vendor_rows);
+        free_typed_rows(&mutated_rows);
+        free(prefix);
+        free(forced_prefix);
+        free(mutated);
+        free(raw);
+        free(expected);
+    }
 }
 
 static const char *const emby_controlled_env_gates[] = {
@@ -3716,29 +4431,6 @@ DEFINE_EMBY_DASHBOARD_OFF_ROW(emby_dashboard_garbage, "dashboard-garbage-off");
 
 static const char emby_select_one_sql[] = "SELECT 1";
 
-static const char emby_latest_limit20_sql[] =
-    "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (100) )"
-    "select A.Id from mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=42 "
-    "where A.Type=8 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT 20";
-
-static const char emby_latest_limit20_expected_sql[] =
-    "WITH ranked(id, dc, gk) AS MATERIALIZED ("
-    "  SELECT A.Id, A.DateCreated, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-    "  FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_episodes_dcn_gk "
-    "  WHERE A.Type = 8 "
-    "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (100) ) "
-    "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = 42 AND U0.played <> 0 ) "
-    "AND NOT EXISTS (      SELECT 1 "
-    "      FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_gk_dc "
-    "      WHERE B.Type = 8 AND coalesce(B.SeriesPresentationUniqueKey, B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-    "AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) "
-    "AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (100) ) "
-    "AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = 42 AND UB.played <> 0 ) ) "
-    "ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ASC LIMIT 20 ) "
-    "SELECT A.Id FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id LEFT JOIN UserDatas "
-    "ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = 42 "
-    "ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.gk ASC LIMIT 20";
-
 static const char emby_latest_resume_sql[] =
     "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (100) )select count(*) OVER() AS TotalRecordCount,A.type,A.Id,A.SeriesPresentationUniqueKey,UserDatas.PlaybackPositionTicks,"
     "((Coalesce(A.SortParentIndexNumber,A.ParentIndexNumber, 1) * 1000000) + Coalesce(A.SortIndexNumber, A.IndexNumber, 0) + (Select Case When Coalesce(A.ParentIndexNumber,1)=0 Then 0 Else 0.5 End) + (Select Case When Coalesce(A.ParentIndexNumber,1)=0 Then (Cast(Coalesce(A.IndexNumber, 0) as REAL) / 100000) Else 0 End)) EpisodeAbsoluteIndexNumber "
@@ -4092,7 +4784,7 @@ static const rsh_db_spec emby_latest_candidate_db[] = {
         .relative_path = "library.db",
         .kind = RSH_DB_CANDIDATE,
         .storage = RSH_DB_RELATIVE,
-        .setup_profile = EMBY_PROFILE_LATEST_INDEXES
+        .setup_profile = EMBY_PROFILE_D5B_MIXED_ALL_INDEXES
     }
 };
 
@@ -4231,11 +4923,177 @@ DEFINE_EMBY_SCALAR_PHASE(
     emby_fixture_canary_cases
 );
 
+static int rsh_custom_adapter_emby_latest_limit20(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *sql = make_latest_sql_form("A.Id ", "100", 0, "42", "20");
+    char *expected = make_latest_expected_form("A.Id ", "100", "42", "20");
+
+    (void)immutable_data;
+    expect_sql(db, "latest-limit20", sql, -1, 2, expected, 0);
+    free(expected);
+    free(sql);
+    return SQLITE_OK;
+}
+
+static int rsh_custom_adapter_emby_latest_literal_range(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    int value;
+
+    (void)immutable_data;
+    for (value = 1; value <= 32; value++) {
+        char limit[3];
+        char label[96];
+        char *sql;
+        char *expected;
+
+        snprintf(limit, sizeof(limit), "%d", value);
+        snprintf(label, sizeof(label),
+                 "episodes-latest-literal-01-through-32/%d", value);
+        sql = make_latest_sql_form("A.Id ", "100", 0, "12", limit);
+        expected = make_latest_expected_form("A.Id ", "100", "12", limit);
+        expect_sql(db, label, sql, -1, 2, expected, 0);
+        free(expected);
+        free(sql);
+
+        snprintf(label, sizeof(label),
+                 "movies-latest-literal-01-through-32/%d", value);
+        sql = make_movies_latest_sql_form(
+            1, "100", 0, EMBY_MOVIES_LATEST_COMPACT_PROJECTION, "12", limit
+        );
+        expected = make_movies_latest_expected_projection(
+            "100", EMBY_MOVIES_LATEST_COMPACT_PROJECTION, "12", limit
+        );
+        expect_sql(db, label, sql, -1, 2, expected, 0);
+        free(expected);
+        free(sql);
+
+        snprintf(label, sizeof(label),
+                 "mixed-latest-literal-01-through-32/%d", value);
+        sql = make_mixed_latest_sql("12", limit);
+        expected = make_mixed_latest_expected("12", limit);
+        expect_mixed_latest_sql(db, label, sql, expected, 0, 0);
+        free(expected);
+        free(sql);
+    }
+    return SQLITE_OK;
+}
+
+static int rsh_custom_adapter_emby_latest_parser_canaries(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const char *invalid_limits[] = {
+        "0", "33", "01", "+1", "-1", "999999999999999999999999999999999"
+    };
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    size_t i;
+    char *sql;
+    char *expected;
+
+    (void)immutable_data;
+    for (i = 0; i < sizeof(invalid_limits) / sizeof(invalid_limits[0]); i++) {
+        sql = make_latest_sql_form(
+            "A.Id ", "100", 0, "12", invalid_limits[i]
+        );
+        expect_sql(db, "episodes-latest-limit-negative", sql, -1, 2, sql, 0);
+        free(sql);
+        sql = make_movies_latest_sql_form(
+            1, "100", 0, "A.Id ", "12", invalid_limits[i]
+        );
+        expect_sql(db, "movies-latest-limit-negative", sql, -1, 2, sql, 0);
+        free(sql);
+        sql = make_mixed_latest_sql("12", invalid_limits[i]);
+        expect_sql(db, "mixed-latest-limit-negative", sql, -1, 2, sql, 0);
+        free(sql);
+    }
+
+    sql = make_latest_sql_form("A.Id ", "0100,200", 0, "12", "12");
+    expect_sql(db, "episodes-latest-json-leading-zero-list", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_latest_sql_form("A.Id ", "0100", 1, "12", "12");
+    expect_sql(db, "episodes-latest-json-leading-zero-scalar", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_movies_latest_sql_form(1, "0100,200", 0, "A.Id ", "12", "12");
+    expect_sql(db, "movies-latest-json-leading-zero-list", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_movies_latest_sql_form(1, "0100", 1, "A.Id ", "12", "12");
+    expect_sql(db, "movies-latest-json-leading-zero-scalar", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_mixed_latest_sql_form("0,0100", "12", "3");
+    expect_sql(db, "mixed-latest-json-leading-zero", sql, -1, 2, sql, 0);
+    free(sql);
+
+    sql = make_latest_sql_form("A.Id ", "100", 0, "12", "12 OFFSET 12");
+    expect_sql(db, "episodes-latest-offset-negative", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_movies_latest_sql_form(
+        1, "100", 0, "A.Id ", "12", "12 OFFSET 12"
+    );
+    expect_sql(db, "movies-latest-offset-negative", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_mixed_latest_sql("12", "12 OFFSET 12");
+    expect_sql(db, "mixed-latest-offset-negative", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_latest_sql_form("A.Id ", "100", 0, "?", "12");
+    expect_sql(db, "episodes-latest-bound-user-negative", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_movies_latest_sql_form(1, "100", 0, "A.Id ", "?", "12");
+    expect_sql(db, "movies-latest-bound-user-negative", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_latest_sql_form("A.Id ", "100", 0, "12", ":limit");
+    expect_sql(db, "episodes-latest-named-limit-negative", sql, -1, 2, sql, 0);
+    free(sql);
+    sql = make_mixed_latest_sql("?", "?1");
+    expect_sql(db, "mixed-latest-numbered-limit-negative", sql, -1, 2, sql, 0);
+    free(sql);
+
+    sql = make_latest_sql_form("A.Id ", "0", 1, "12", "12");
+    expected = make_latest_expected_form("A.Id ", "0", "12", "12");
+    expect_sql(db, "episodes-latest-json-zero", sql, -1, 2, expected, 0);
+    free(expected);
+    free(sql);
+    sql = make_movies_latest_sql_form(1, "-1", 1, "A.Id ", "12", "12");
+    expected = make_movies_latest_expected_projection("-1", "A.Id ", "12", "12");
+    expect_sql(db, "movies-latest-json-minus-one", sql, -1, 2, expected, 0);
+    free(expected);
+    free(sql);
+    return SQLITE_OK;
+}
+
 static const rsh_case_spec emby_latest_limit20_cases[] = {
-    EMBY_SQL_CASE(
-        "latest-limit20", emby_latest_limit20_sql,
-        emby_latest_limit20_expected_sql
-    )
+    {
+        .label = "latest-limit20",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_latest_limit20,
+        }
+    },
+    {
+        .label = "latest-literal-range",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_latest_literal_range,
+        }
+    },
+    {
+        .label = "latest-parser-canaries",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_latest_parser_canaries,
+        }
+    }
 };
 DEFINE_EMBY_SCALAR_PHASE(
     emby_latest_limit20_phases, "latest-limit20", emby_latest_candidate_db,
@@ -5142,7 +6000,7 @@ static int rsh_matrix_assert_emby_dashboard(
         );
         require_contains(
             "dashboard-latest-expected/ranked", expected,
-            "WITH ranked(id, dc, gk) AS MATERIALIZED ("
+            "WITH ids(id)AS MATERIALIZED"
         );
         require_absent(
             "dashboard-latest-expected/keys", expected, "WITH keys(gk)"
@@ -5188,7 +6046,7 @@ static int rsh_matrix_assert_emby_dashboard(
         );
         require_contains(
             "dashboard-latest-limit16/ranked", expected,
-            "WITH ranked(id, dc, gk) AS MATERIALIZED ("
+            "WITH ids(id)AS MATERIALIZED"
         );
         require_absent(
             "dashboard-latest-limit16/keys", expected, "WITH keys(gk)"
@@ -5746,13 +6604,13 @@ static int rsh_custom_adapter_dashboard_fix_b_c_identity(
     }
     {
         char *oracle = make_latest_sql_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", 0, "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", 0, "42", "12"
         );
         char *scalar = make_latest_sql_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", 1, "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", 1, "42", "12"
         );
         char *expected = make_latest_expected_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", "42", "12"
         );
 
         contract_parity_require(
@@ -5767,10 +6625,10 @@ static int rsh_custom_adapter_dashboard_fix_b_c_identity(
     {
         char ids[32];
         char *scalar = make_latest_sql_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", 1, "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", 1, "42", "12"
         );
         char *expected = make_latest_expected_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", "42", "12"
         );
 
         contract_parity_require(
@@ -5890,11 +6748,11 @@ static int rsh_matrix_assert_emby_d5b_fix(
         break;
     case EMBY_D5B_FIX_EPISODES_E2:
         sql = make_latest_sql_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", 1, "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", 1, "42", "12"
         );
         sql_owned = 1;
         expected = make_latest_expected_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "100", "42", "12"
         );
         rsh_run_emby_matrix_sql_exact(
             context, matrix_case->label, sql, expected,
@@ -5903,11 +6761,11 @@ static int rsh_matrix_assert_emby_d5b_fix(
         break;
     case EMBY_D5B_FIX_EPISODES_MINUS_ONE:
         sql = make_latest_sql_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", 1, "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", 1, "42", "12"
         );
         sql_owned = 1;
         expected = make_latest_expected_form(
-            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", "12"
+            EMBY_EPISODES_LATEST_WIDE_PROJECTION, "-1", "42", "12"
         );
         rsh_run_emby_matrix_sql_exact(
             context, matrix_case->label, sql, expected,
@@ -7527,6 +8385,7 @@ static int rsh_custom_adapter_dashboard_mixed_identity(
         failf("FAIL [dashboard-mixed-identity/matrix-context]");
     }
     analyzed = context->matrix_cell->axis_indices[0] == 1;
+    if (!analyzed) require_latest_eqp_scope_canaries();
     raw = make_mixed_latest_sql("42", "3");
     expected = make_mixed_latest_expected("42", "3");
     vendor_rows = collect_typed_rows(
@@ -7544,16 +8403,67 @@ static int rsh_custom_adapter_dashboard_mixed_identity(
                    "mixed-byte-identity-before-analyze",
         &vendor_rows, &candidate_rows
     );
+    require_latest_eqp(
+        candidate_db,
+        analyzed ? "latest-eqp-mixed-after-analyze" :
+                   "latest-eqp-mixed-before-analyze",
+        expected,
+        "idx_dshadow_emby_latest_mixed_dcn_gk",
+        "idx_dshadow_emby_latest_mixed_gk_dc",
+        0
+    );
     free_typed_rows(&vendor_rows);
     free_typed_rows(&candidate_rows);
+    free(raw);
+    free(expected);
+
+    raw = make_latest_sql_form("A.Id ", "100", 0, "42", "16");
+    expected = make_latest_expected_form("A.Id ", "100", "42", "16");
+    require_contains("latest-eqp-episodes-literal-cap", expected, "AS G LIMIT 16)SELECT");
+    require_latest_eqp(
+        candidate_db,
+        analyzed ? "latest-eqp-episodes-after-analyze" :
+                   "latest-eqp-episodes-before-analyze",
+        expected,
+        "idx_dshadow_emby_latest_episodes_dcn_gk",
+        "idx_dshadow_emby_latest_gk_dc",
+        0
+    );
+    free(raw);
+    free(expected);
+
+    raw = make_movies_latest_sql_form(1, "100", 0, "A.Id ", "42", "16");
+    expected = make_movies_latest_expected_projection("100", "A.Id ", "42", "16");
+    require_contains("latest-eqp-movies-literal-cap", expected, "AS G LIMIT 16)SELECT");
+    require_latest_eqp(
+        candidate_db,
+        analyzed ? "latest-eqp-movies-after-analyze" :
+                   "latest-eqp-movies-before-analyze",
+        expected,
+        "idx_dshadow_emby_latest_movies_dcn_puk",
+        "idx_dshadow_emby_latest_movies_puk_dc_cover",
+        1
+    );
     free(raw);
     free(expected);
     if (!analyzed) return SQLITE_OK;
 
     raw = make_mixed_latest_sql("?", "?");
     expected = make_mixed_latest_expected("?", "?");
+    require_contains(
+        "latest-eqp-mixed-bound-cap", expected,
+        "THEN 32 ELSE 0 END)SELECT"
+    );
+    require_latest_eqp(
+        candidate_db, "latest-eqp-mixed-bound-after-analyze", expected,
+        "idx_dshadow_emby_latest_mixed_dcn_gk",
+        "idx_dshadow_emby_latest_mixed_gk_dc", 0
+    );
     {
         mixed_limit_bind_case limit_cases[] = {
+            MIXED_LIMIT_ONE,
+            MIXED_LIMIT_THIRTY_TWO,
+            MIXED_LIMIT_THIRTY_THREE,
             MIXED_LIMIT_ZERO,
             MIXED_LIMIT_NEGATIVE,
             MIXED_LIMIT_NULL,
@@ -7588,6 +8498,75 @@ static int rsh_custom_adapter_dashboard_mixed_identity(
     free(raw);
     free(expected);
 
+    {
+        mixed_limit_bind_case limit_cases[] = {
+            MIXED_LIMIT_ONE,
+            MIXED_LIMIT_THIRTY_TWO,
+            MIXED_LIMIT_THIRTY_THREE,
+            MIXED_LIMIT_ZERO,
+            MIXED_LIMIT_NEGATIVE,
+            MIXED_LIMIT_NULL
+        };
+        int family;
+        size_t i;
+        for (family = 0; family < 2; family++) {
+            const char *family_name = family == 0 ? "episodes" : "movies";
+            raw = family == 0
+                ? make_latest_sql_form("A.Id ", "100", 0, "42", "?")
+                : make_movies_latest_sql_form(1, "100", 0, "A.Id ", "42", "?");
+            expected = family == 0
+                ? make_latest_expected_form("A.Id ", "100", "42", "?")
+                : make_movies_latest_expected_projection("100", "A.Id ", "42", "?");
+            require_contains(
+                family == 0 ? "latest-eqp-episodes-bound-cap" :
+                              "latest-eqp-movies-bound-cap",
+                expected, "THEN 32 ELSE 0 END)SELECT"
+            );
+            require_latest_eqp(
+                candidate_db,
+                family == 0 ? "latest-eqp-episodes-bound-after-analyze" :
+                              "latest-eqp-movies-bound-after-analyze",
+                expected,
+                family == 0 ? "idx_dshadow_emby_latest_episodes_dcn_gk" :
+                              "idx_dshadow_emby_latest_movies_dcn_puk",
+                family == 0 ? "idx_dshadow_emby_latest_gk_dc" :
+                              "idx_dshadow_emby_latest_movies_puk_dc_cover",
+                family
+            );
+            for (i = 0; i < sizeof(limit_cases) / sizeof(limit_cases[0]); i++) {
+                char vendor_label[128];
+                char candidate_label[128];
+                int vendor_rc;
+                int candidate_rc;
+                snprintf(
+                    vendor_label, sizeof(vendor_label),
+                    "%s-latest-bound-vendor-%lu", family_name,
+                    (unsigned long)i
+                );
+                snprintf(
+                    candidate_label, sizeof(candidate_label),
+                    "%s-latest-bound-candidate-%lu", family_name,
+                    (unsigned long)i
+                );
+                vendor_rows = collect_bound_latest_ids(
+                    vendor_db, vendor_label, raw, raw, limit_cases[i], &vendor_rc
+                );
+                candidate_rows = collect_bound_latest_ids(
+                    candidate_db, candidate_label, raw, expected,
+                    limit_cases[i], &candidate_rc
+                );
+                require_int("latest-bound/rc-parity", candidate_rc, vendor_rc);
+                require_ordered_full_row_identity(
+                    "latest-bound/row-order-parity", &vendor_rows, &candidate_rows
+                );
+                free_typed_rows(&vendor_rows);
+                free_typed_rows(&candidate_rows);
+            }
+            free(raw);
+            free(expected);
+        }
+    }
+
 #define EMBY_D6_MIXED_ID_ASSERT( \
     ancestor, collect_label, assertion_label, expected_ids) \
     do { \
@@ -7620,6 +8599,8 @@ static int rsh_custom_adapter_dashboard_mixed_identity(
     );
 
 #undef EMBY_D6_MIXED_ID_ASSERT
+
+    require_latest_false_guard_isolation(vendor_db, candidate_db);
 
     return SQLITE_OK;
 }
@@ -8882,7 +9863,7 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
         latest_expected, 0
     );
     latest_new_corr_sql = replace_once(latest_sql, "in (100)", "in (101)");
-    latest_new_corr_expected = make_latest_expected_form("A.Id ", "101", "12");
+    latest_new_corr_expected = make_latest_expected_form("A.Id ", "101", "12", "12");
     expect_sql(
         db, "obs-dashboard-latest-new-corr", latest_new_corr_sql, -1, 2,
         latest_new_corr_expected, 0
@@ -9888,9 +10869,18 @@ static const rsh_case_spec emby_direct_test_api_cases[] = {
         }
     }
 };
+static const rsh_db_spec emby_direct_test_api_dbs[] = {
+    {
+        .role = "candidate",
+        .relative_path = "library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = EMBY_PROFILE_D5B_MIXED_ALL_INDEXES
+    }
+};
 DEFINE_EMBY_SCALAR_PHASE(
     emby_direct_test_api_phases, "direct-test-api",
-    emby_env_candidate_db, emby_direct_test_api_cases
+    emby_direct_test_api_dbs, emby_direct_test_api_cases
 );
 
 typedef struct emby_direct_fail_open_family_spec {
@@ -9909,7 +10899,11 @@ static int rsh_custom_adapter_emby_direct_fail_open_family(
     static const enum direct_fault_mode faults[] = {
         DIRECT_FAULT_CANDIDATE_ERROR,
         DIRECT_FAULT_CANDIDATE_ERROR_WITH_STMT,
-        DIRECT_FAULT_CANDIDATE_WRONG_TAIL
+        DIRECT_FAULT_CANDIDATE_WRONG_TAIL,
+        DIRECT_FAULT_LATEST_BIND_MISMATCH,
+        DIRECT_FAULT_LATEST_NAMED_BIND_MISMATCH,
+        DIRECT_FAULT_LATEST_COLUMN_MISMATCH,
+        DIRECT_FAULT_LATEST_INDEX_MISMATCH
     };
     const emby_direct_fail_open_family_spec *spec =
         (const emby_direct_fail_open_family_spec *)immutable_data;
@@ -9919,7 +10913,7 @@ static int rsh_custom_adapter_emby_direct_fail_open_family(
     sqlite3_stmt *baseline_stmt;
     char *raw = spec->movies
         ? make_movies_latest_sql(1, "100", "42", "12")
-        : make_latest_sql("A.Id ", "12");
+        : make_latest_sql("A.Id,A.Name ", "12");
     size_t i;
 
     for (baseline_stmt = sqlite3_next_stmt(db, NULL); baseline_stmt;
@@ -9945,6 +10939,10 @@ static int rsh_custom_adapter_emby_direct_fail_open_family(
         direct_fault = faults[i];
         direct_candidate_calls = 0;
         direct_original_calls = 0;
+        direct_skipped_calls = 0;
+        direct_skipped_reason = NULL;
+        direct_skipped_mode = OBS_MODE_NONE;
+        direct_shadowed_calls = 0;
         rc = emby_fts_rewrite_prepare(
             db, raw, -1, 0, &stmt, &tail, FTS_REWRITE_PREPARE_V2
         );
@@ -9955,6 +10953,40 @@ static int rsh_custom_adapter_emby_direct_fail_open_family(
         require_int(
             "direct-fail-open/original-calls", direct_original_calls, 1
         );
+        require_int("direct-fail-open/skipped-calls", direct_skipped_calls, 1);
+        require_int(
+            "direct-fail-open/skipped-mode", direct_skipped_mode,
+            spec->movies ? OBS_MODE_EMBY_MOVIES_LATEST :
+                           OBS_MODE_EMBY_EPISODES_LATEST
+        );
+        require_int("direct-fail-open/no-shadow", direct_shadowed_calls, 0);
+        if (faults[i] == DIRECT_FAULT_CANDIDATE_ERROR ||
+            faults[i] == DIRECT_FAULT_CANDIDATE_ERROR_WITH_STMT) {
+            require_str_eq(
+                "direct-fail-open/skipped-reason", direct_skipped_reason,
+                "rewritten_prepare_failed"
+            );
+        } else if (faults[i] == DIRECT_FAULT_CANDIDATE_WRONG_TAIL) {
+            require_str_eq(
+                "direct-fail-open/skipped-reason", direct_skipped_reason,
+                "tail_mismatch"
+            );
+        } else if (faults[i] == DIRECT_FAULT_LATEST_COLUMN_MISMATCH) {
+            require_str_eq(
+                "direct-fail-open/skipped-reason", direct_skipped_reason,
+                "candidate_column_mismatch"
+            );
+        } else if (faults[i] == DIRECT_FAULT_LATEST_INDEX_MISMATCH) {
+            require_str_eq(
+                "direct-fail-open/skipped-reason", direct_skipped_reason,
+                "candidate_index_mismatch"
+            );
+        } else {
+            require_str_eq(
+                "direct-fail-open/skipped-reason", direct_skipped_reason,
+                "candidate_bind_mismatch"
+            );
+        }
         require_str_eq("direct-fail-open/sql", sqlite3_sql(stmt), raw);
         if (tail != raw + strlen(raw)) {
             failf(
@@ -10085,11 +11117,13 @@ static const direct_mixed_fail_open_case emby_direct_fail_open_mixed_cells[] = {
      "rewritten_prepare_failed", 1, 0, 19, 1, 1},
     {"tail-mismatch", DIRECT_FAULT_CANDIDATE_WRONG_TAIL, 0, 1,
      "tail_mismatch", 1, 0, 19, 1, 1},
-    {"accept-bind-mismatch", DIRECT_FAULT_MIXED_BIND_MISMATCH, 0, 1,
+    {"accept-bind-mismatch", DIRECT_FAULT_LATEST_BIND_MISMATCH, 0, 1,
      "candidate_bind_mismatch", 1, 1, 1, 1, 1},
-    {"accept-column-mismatch", DIRECT_FAULT_MIXED_COLUMN_MISMATCH, 0, 1,
+    {"accept-named-bind-mismatch", DIRECT_FAULT_LATEST_NAMED_BIND_MISMATCH, 0, 1,
+     "candidate_bind_mismatch", 1, 1, 1, 1, 1},
+    {"accept-column-mismatch", DIRECT_FAULT_LATEST_COLUMN_MISMATCH, 0, 1,
      "candidate_column_mismatch", 1, 0, 1, 1, 1},
-    {"accept-index-mismatch", DIRECT_FAULT_MIXED_INDEX_MISMATCH, 0, 1,
+    {"accept-index-mismatch", DIRECT_FAULT_LATEST_INDEX_MISMATCH, 0, 1,
      "candidate_index_mismatch", 1, 0, 19, 0, 1}
 };
 

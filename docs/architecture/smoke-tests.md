@@ -222,14 +222,19 @@ It proves:
   the one-level and exact two-level ItemLinks forms, malformed type slots,
   duplicate membership, duplicate-link/NULL/no-hit fixtures, and ordered
   type-tagged row parity.
-- DASHBOARD default-off behavior and literal-0 Episodes-Latest paired-index
-  anti-join, guarded movies-Latest date-ordered anti-join behavior, and the
-  mixed-Latest date-first/group-first index pair
-  anti-join behavior. Mixed coverage includes the exact 19-column list form,
-  literal/bare-`?` user and LIMIT combinations, anonymous parameter order,
+- DASHBOARD default-off behavior and literal-0 Episodes-Latest, movies-Latest,
+  and mixed-Latest three-step count, walk/aggregate, and seek behavior. The
+  suite covers literal LIMIT `1..32`, bound `1`, `32`, `33`, `0`, `-1`, and
+  NULL, same-statement vendor fallback, canonical JSON-decimal canaries, and
+  literal versus bound ranked caps. Mixed coverage includes the exact
+  19-column list form, all literal/bare-`?` user and LIMIT combinations,
+  anonymous parameter order,
   Type/guard/grammar/projection negatives, zero disabled/clean-miss probes,
   forced-index and 19-column acceptance, and tie-free full typed-byte identity
-  before and after `ANALYZE`. Its fixture separately exercises cross-type group
+  before and after `ANALYZE`. Structured EQP checks require the ancestor index,
+  family date-first walk, family group-first seek, final rowid lookup, DISTINCT
+  sorter, no automatic index, and the movies-only last-term seek sorter. Its
+  fixture separately exercises cross-type group
   collisions, equal-date lower-`Id`, NULL group keys, all-NULL dates,
   played/NULL/absent state, ancestor-invisible rows, and deterministic `gk`
   ordering across a LIMIT-boundary tie. Existing single-type coverage retains list and one-parenthesis
@@ -260,12 +265,13 @@ It proves:
   window, bare-star, parenthesized-projection, series-browse, XB, UB, and direct
   candidate-error/partial-statement/wrong-tail coverage. Missing-index and
   definition-mismatch logs are sampled process-wide per mode while probe errors
-  remain unsuppressed.
+  remain unsuppressed. Direct acceptance faults cover bind count, named binds,
+  result-column count, and each forced index for all three Latest modes.
   No-guard is
   matcher-non-applying: Type=5 passes, guarded-tail miss logs capture_miss, and
   original SQL prepares.
 - fixture canaries under `tests/fixtures/emby-fts-rewrite/`.
-- exact paired-index Episodes SQL for LIMIT 12/16/20 plus an Episodes semantic
+- exact tracked-fixture Episodes SQL across literal LIMIT `1..32` plus an Episodes semantic
   fixture before and after full `ANALYZE`: singleton, distinct-date duplicate,
   equal-date lower-`Id` tie, mixed NULL/non-NULL dates, all-NULL dates, NULL
   group key, missing UserDatas, played zero/one, ancestor-invisible newer, and
@@ -273,10 +279,10 @@ It proves:
   order, full projected-row provenance, and vendor group/max-date grain.
 - ordered all-column type-tagged byte identity between separate non-target
   vendor and indexed `library.db` candidate databases for the guarded
-  movies-Latest date-ordered anti-join 36/36
+  movies-Latest three-step candidate 36/36
   literal cells, plus separate 36/36 no-guard
   original-SQL/tail passthrough. For guarded movies-Latest date-ordered
-  anti-join expanded regimes in both stat
+  three-step expanded regimes in both stat
   states, the vendor query executes and must return 20 rows; the candidate must
   return the exact ID sequence `9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9119,9101,9104,9107,9111,9112,9113,9118,9116,9108`,
   and every projected candidate cell must match that ID's fixture row.

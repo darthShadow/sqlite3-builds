@@ -369,11 +369,51 @@ static int emby_validate_integer_slot(const char *sql, const emby_span *slot) {
     return 1;
 }
 
+static int emby_latest_ancestor_json_safe(
+    const char *sql,
+    const emby_span *slot,
+    int scalar
+) {
+    size_t i = slot->start;
+    int need_value = 1;
+
+    if (scalar && slot->end - slot->start == 2 &&
+        memcmp(sql + slot->start, "-1", 2) == 0) {
+        return 1;
+    }
+    while (i < slot->end) {
+        while (i < slot->end && fts_lex_is_space((unsigned char)sql[i])) i++;
+        if (i == slot->end) return !need_value;
+        if (!need_value) {
+            if (sql[i++] != ',') return 0;
+            need_value = 1;
+            continue;
+        }
+        if (sql[i] < '0' || sql[i] > '9') return 0;
+        if (sql[i] == '0' && i + 1 < slot->end &&
+            sql[i + 1] >= '0' && sql[i + 1] <= '9') {
+            return 0;
+        }
+        do {
+            i++;
+        } while (i < slot->end && sql[i] >= '0' && sql[i] <= '9');
+        need_value = 0;
+    }
+    return !need_value;
+}
+
 static int emby_latest_limit_supported(const char *sql, const emby_span *slot) {
+    size_t i;
     size_t n = slot->end - slot->start;
-    return (n == 2 && memcmp(sql + slot->start, "12", 2) == 0) ||
-           (n == 2 && memcmp(sql + slot->start, "16", 2) == 0) ||
-           (n == 2 && memcmp(sql + slot->start, "20", 2) == 0);
+    unsigned value = 0;
+
+    if (n == 0 || n > 2) return 0;
+    if (n > 1 && sql[slot->start] == '0') return 0;
+    for (i = slot->start; i < slot->end; i++) {
+        if (sql[i] < '0' || sql[i] > '9') return 0;
+        value = value * 10u + (unsigned)(sql[i] - '0');
+    }
+    return value >= 1u && value <= 32u;
 }
 
 typedef struct emby_piece {
@@ -894,73 +934,84 @@ static const char EMBY_ANCHOR_MIXED_LATEST_TAIL[] =
 static const char EMBY_MIXED_LATEST_PROJECTION[] =
     "A.type,A.Id,A.IndexNumber,A.Name,A.ParentIndexNumber,A.RunTimeTicks,A.ParentId,A.SeriesName,A.AlbumId,A.SeriesId,A.Images,A.SortIndexNumber,A.SortParentIndexNumber,A.IndexNumberEnd,UserDatas.IsFavorite,UserDatas.Played,UserDatas.PlaybackPositionTicks,UserDatas.AudioStreamIndex,UserDatas.SubtitleStreamIndex ";
 /* Correctness relies on Emby's UserDatas PK uniqueness on (UserDataKeyId, UserId). */
-static const char EMBY_LATEST_TPL_0[] =
-    "WITH ranked(id, dc, gk) AS MATERIALIZED ("
-    "  SELECT A.Id, A.DateCreated, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-    "  FROM MediaItems AS A INDEXED BY " EMBY_LATEST_EPISODES_DCN_GK_INDEX_NAME " "
-    "  WHERE A.Type = 8 AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (";
-static const char EMBY_LATEST_TPL_1[] =
-    ") ) AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = ";
-static const char EMBY_LATEST_TPL_2[] =
-    " AND U0.played <> 0 ) AND NOT EXISTS ("
-    "      SELECT 1 "
-    "      FROM MediaItems AS B INDEXED BY " EMBY_LATEST_INDEX_NAME " "
-    "      WHERE B.Type = 8 AND coalesce(B.SeriesPresentationUniqueKey, B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (";
-static const char EMBY_LATEST_TPL_3[] =
-    ") ) AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = ";
-static const char EMBY_LATEST_TPL_4[] =
-    " AND UB.played <> 0 ) ) ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ASC LIMIT ";
-static const char EMBY_LATEST_TPL_5[] = " ) SELECT ";
-static const char EMBY_LATEST_TPL_6[] =
-    "FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id LEFT JOIN UserDatas ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = ";
-static const char EMBY_LATEST_TPL_7[] =
-    " ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.gk ASC LIMIT ";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_0[] = "WITH ids(id)AS MATERIALIZED(SELECT value FROM json_each('[";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_1[] = "]')),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_episodes_dcn_gk WHERE A.Type=8 ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC,A.Id ASC LIMIT 20000),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT 20000)),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_2[] = " AND U.played<>0)LIMIT ";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_3[] = "))END FROM s1),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_4[] = " THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_5[] = " THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type=8 AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_6[] = " AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT ";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_7[] = "))END FROM s2),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_gk_dc WHERE B.Type=8 AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey)IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_8[] = " AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT ";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_9[] = ")SELECT ";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_10[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=";
+static const char EMBY_EPISODES_LATEST_LITERAL_TPL_11[] = " ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC LIMIT ";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_0[] = "WITH args(row_limit,use_rewrite)AS MATERIALIZED(SELECT column1,column1 BETWEEN 1 AND 32 FROM(VALUES(";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_1[] = "))),ids(id)AS MATERIALIZED(SELECT value FROM json_each(CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN '[";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_2[] = "]' ELSE '[]' END)),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_episodes_dcn_gk WHERE A.Type=8 ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC,A.Id ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END)WHERE(SELECT use_rewrite FROM args)IS TRUE),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_3[] = " AND U.played<>0)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s1 WHERE(SELECT use_rewrite FROM args)IS TRUE),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type=8 AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_4[] = " AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s2 WHERE(SELECT use_rewrite FROM args)IS TRUE),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_gk_dc WHERE B.Type=8 AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey)IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_5[] = " AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 32 ELSE 0 END)SELECT * FROM(SELECT ";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_6[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_7[] = " ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END)UNION ALL SELECT * FROM(";
+static const char EMBY_EPISODES_LATEST_BOUND_TPL_8[] = "CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 0 ELSE(SELECT row_limit FROM args)END)";
 
-/* SQLite leaves the vendor GROUP BY's bare dashboard columns undefined on ties.
-   Newest-non-NULL-date/lower-Id ranking picks one row deterministically; different
-   nullable values are inherent in the vendor tie, not the rewrite. Keep it
-   non-NULL-hardened because consumers must tolerate vendor results. */
-static const char EMBY_MOVIES_LATEST_TPL_0[] =
-    "WITH ranked(id, dc, puk) AS MATERIALIZED ("
-    "  SELECT A.Id, A.DateCreated, A.PresentationUniqueKey "
-    "  FROM MediaItems AS A INDEXED BY " EMBY_LATEST_MOVIES_INDEX_NAME " "
-    "  WHERE A.Type = 5 AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (";
-static const char EMBY_MOVIES_LATEST_TPL_1[] =
-    ") ) AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = ";
-static const char EMBY_MOVIES_LATEST_TPL_2[] =
-    " AND U0.played <> 0 ) AND NOT EXISTS ("
-    "      SELECT 1 "
-    "      FROM MediaItems AS B INDEXED BY " EMBY_LATEST_MOVIES_PUK_DC_INDEX_NAME " "
-    "      WHERE B.Type = 5 AND B.PresentationUniqueKey IS A.PresentationUniqueKey AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (";
-static const char EMBY_MOVIES_LATEST_TPL_3[] =
-    ") ) AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = ";
-static const char EMBY_MOVIES_LATEST_TPL_4[] =
-    " AND UB.played <> 0 ) ) ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, A.PresentationUniqueKey ASC LIMIT ";
-static const char EMBY_MOVIES_LATEST_TPL_5[] = " ) SELECT ";
-static const char EMBY_MOVIES_LATEST_TPL_6[] =
-    "FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id LEFT JOIN UserDatas ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = ";
-static const char EMBY_MOVIES_LATEST_TPL_7[] =
-    " ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.puk ASC LIMIT ";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_0[] = "WITH ids(id)AS MATERIALIZED(SELECT value FROM json_each('[";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_1[] = "]')),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,A.PresentationUniqueKey,A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_movies_dcn_puk WHERE A.Type=5 ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,A.PresentationUniqueKey ASC,A.Id ASC LIMIT 20000),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT 20000)),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_2[] = " AND U.played<>0)LIMIT ";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_3[] = "))END FROM s1),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_4[] = " THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_5[] = " THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT A.PresentationUniqueKey AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type=5 AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_6[] = " AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT ";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_7[] = "))END FROM s2),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_movies_puk_dc_cover WHERE B.Type=5 AND B.PresentationUniqueKey IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_8[] = " AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT ";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_9[] = ")SELECT ";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_10[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=";
+static const char EMBY_MOVIES_LATEST_LITERAL_TPL_11[] = " ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,A.PresentationUniqueKey ASC LIMIT ";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_0[] = "WITH args(row_limit,use_rewrite)AS MATERIALIZED(SELECT column1,column1 BETWEEN 1 AND 32 FROM(VALUES(";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_1[] = "))),ids(id)AS MATERIALIZED(SELECT value FROM json_each(CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN '[";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_2[] = "]' ELSE '[]' END)),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,A.PresentationUniqueKey,A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_movies_dcn_puk WHERE A.Type=5 ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,A.PresentationUniqueKey ASC,A.Id ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END)WHERE(SELECT use_rewrite FROM args)IS TRUE),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_3[] = " AND U.played<>0)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s1 WHERE(SELECT use_rewrite FROM args)IS TRUE),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT A.PresentationUniqueKey AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type=5 AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_4[] = " AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s2 WHERE(SELECT use_rewrite FROM args)IS TRUE),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_movies_puk_dc_cover WHERE B.Type=5 AND B.PresentationUniqueKey IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_5[] = " AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 32 ELSE 0 END)SELECT * FROM(SELECT ";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_6[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_7[] = " ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,A.PresentationUniqueKey ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END)UNION ALL SELECT * FROM(";
+static const char EMBY_MOVIES_LATEST_BOUND_TPL_8[] = "CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 0 ELSE(SELECT row_limit FROM args)END)";
 
-static const char EMBY_MIXED_LATEST_TPL_0[] =
-    "WITH mixed_latest_args(user_id, row_limit) AS MATERIALIZED ( VALUES (";
-static const char EMBY_MIXED_LATEST_TPL_1[] =
-    ", ";
-static const char EMBY_MIXED_LATEST_TPL_2[] =
-    ") ), ranked(id, dc, gk) AS MATERIALIZED ("
-    "  SELECT A.Id, A.DateCreated, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) "
-    "  FROM MediaItems AS A INDEXED BY " EMBY_LATEST_MIXED_DCN_GK_INDEX_NAME " "
-    "  CROSS JOIN mixed_latest_args AS Args "
-    "  WHERE A.Type IN (8,5) AND EXISTS ( SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId = A.Id AND X.AncestorId IN (";
-static const char EMBY_MIXED_LATEST_TPL_3[] =
-    ") ) AND NOT EXISTS ( SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId = A.UserDataKeyId AND U0.UserId = Args.user_id AND U0.played <> 0 ) AND NOT EXISTS ("
-    "      SELECT 1 "
-    "      FROM MediaItems AS B INDEXED BY " EMBY_LATEST_MIXED_GK_DC_INDEX_NAME " "
-    "      WHERE B.Type IN (8,5) AND coalesce(B.SeriesPresentationUniqueKey, B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) AND ( (B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated > A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id < A.Id) ) AND EXISTS ( SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId = B.Id AND XB.AncestorId IN (";
-static const char EMBY_MIXED_LATEST_TPL_4[] =
-    ") ) AND NOT EXISTS ( SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId = B.UserDataKeyId AND UB.UserId = Args.user_id AND UB.played <> 0 ) ) ORDER BY (A.DateCreated IS NULL) ASC, A.DateCreated DESC, coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ASC LIMIT (SELECT row_limit FROM mixed_latest_args) ) SELECT ";
-static const char EMBY_MIXED_LATEST_TPL_5[] =
-    "FROM ranked AS R JOIN MediaItems AS A ON A.Id = R.id CROSS JOIN mixed_latest_args AS Args LEFT JOIN UserDatas ON A.UserDataKeyId = UserDatas.UserDataKeyId AND UserDatas.UserId = Args.user_id ORDER BY (R.dc IS NULL) ASC, R.dc DESC, R.gk ASC LIMIT (SELECT row_limit FROM mixed_latest_args)";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_0[] = "WITH ids(id)AS MATERIALIZED(SELECT value FROM json_each('[";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_1[] = "]')),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk WHERE A.Type IN(8,5)ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC,A.Id ASC LIMIT 20000),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT 20000)),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_2[] = " AND U.played<>0)LIMIT ";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_3[] = "))END FROM s1),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_4[] = " THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_5[] = " THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type IN(8,5)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_6[] = " AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT ";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_7[] = "))END FROM s2),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc WHERE B.Type IN(8,5)AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey)IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_8[] = " AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT ";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_9[] = ")SELECT ";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_10[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=";
+static const char EMBY_MIXED_LATEST_LITERAL_TPL_11[] = " ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC LIMIT ";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_0[] = "WITH args(user_id)AS MATERIALIZED(VALUES(";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_1[] = ")),ids(id)AS MATERIALIZED(SELECT value FROM json_each('[";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_2[] = "]')),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk WHERE A.Type IN(8,5)ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC,A.Id ASC LIMIT 20000),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT 20000)),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=(SELECT user_id FROM args) AND U.played<>0)LIMIT ";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_3[] = "))END FROM s1),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_4[] = " THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_5[] = " THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type IN(8,5)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=(SELECT user_id FROM args) AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT ";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_6[] = "))END FROM s2),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc WHERE B.Type IN(8,5)AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey)IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=(SELECT user_id FROM args) AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT ";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_7[] = ")SELECT ";
+static const char EMBY_MIXED_LATEST_USER_BOUND_TPL_8[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=(SELECT user_id FROM args) ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC LIMIT ";
+static const char EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_0[] = "WITH args(user_id,row_limit,use_rewrite)AS MATERIALIZED(SELECT column1,column2,column2 BETWEEN 1 AND 32 FROM(VALUES(";
+static const char EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_1[] = ",";
+static const char EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_2[] = "))),ids(id)AS MATERIALIZED(SELECT value FROM json_each(CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN '[";
+static const char EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_3[] = "]' ELSE '[]' END)),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk WHERE A.Type IN(8,5)ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC,A.Id ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END)WHERE(SELECT use_rewrite FROM args)IS TRUE),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=(SELECT user_id FROM args)AND U.played<>0)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s1 WHERE(SELECT use_rewrite FROM args)IS TRUE),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type IN(8,5)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=(SELECT user_id FROM args)AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s2 WHERE(SELECT use_rewrite FROM args)IS TRUE),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc WHERE B.Type IN(8,5)AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey)IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=(SELECT user_id FROM args)AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 32 ELSE 0 END)SELECT * FROM(SELECT ";
+static const char EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_4[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=(SELECT user_id FROM args)ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END)UNION ALL SELECT * FROM(";
+static const char EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_5[] = "CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 0 ELSE(SELECT row_limit FROM args)END)";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_0[] = "WITH args(user_id,row_limit,use_rewrite)AS MATERIALIZED(SELECT column1,column2,column2 BETWEEN 1 AND 32 FROM(VALUES(";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_1[] = ",";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_2[] = "))),ids(id)AS MATERIALIZED(SELECT value FROM json_each(CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN '[";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_3[] = "]' ELSE '[]' END)),head2(id,gk,udk)AS NOT MATERIALIZED(SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.UserDataKeyId FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk WHERE A.Type IN(8,5)ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC,A.Id ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END),s1(c)AS MATERIALIZED(SELECT count(*)FROM(SELECT 1 FROM AncestorIds2 AS XC WHERE XC.AncestorId IN(SELECT id FROM ids)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 20000 ELSE 0 END)WHERE(SELECT use_rewrite FROM args)IS TRUE),s2(c,wj)AS MATERIALIZED(SELECT c,CASE WHEN c>=20000 THEN(SELECT json_group_array(gk)FROM(SELECT DISTINCT H.gk AS gk FROM head2 AS H WHERE EXISTS(SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=H.id AND(X.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=H.udk AND U.UserId=(SELECT user_id FROM args)AND U.played<>0)LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s1 WHERE(SELECT use_rewrite FROM args)IS TRUE),dec(path,gj)AS MATERIALIZED(SELECT CASE WHEN c<20000 THEN 1 WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN 2 ELSE 3 END,CASE WHEN json_array_length(wj)>=(SELECT row_limit FROM args)THEN wj ELSE(SELECT json_group_array(gk)FROM(SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)AS gk FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A WHERE X.AncestorId IN(SELECT id FROM ids)AND A.Id=X.ItemId AND A.Type IN(8,5)AND NOT EXISTS(SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=(SELECT user_id FROM args)AND U.played<>0)GROUP BY gk ORDER BY(max(A.DateCreated)IS NULL)ASC,max(A.DateCreated)DESC,gk ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END))END FROM s2 WHERE(SELECT use_rewrite FROM args)IS TRUE),ranked(id)AS MATERIALIZED(SELECT(SELECT B.Id FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc WHERE B.Type IN(8,5)AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey)IS G.value AND EXISTS(SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND(XB.AncestorId IN(SELECT id FROM ids))IS TRUE)AND NOT EXISTS(SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=(SELECT user_id FROM args)AND UB.played<>0)ORDER BY B.DateCreated DESC,B.Id ASC LIMIT 1)FROM dec AS D,json_each(D.gj)AS G LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 32 ELSE 0 END)SELECT * FROM(SELECT ";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_4[] = "FROM ranked AS R JOIN MediaItems AS A ON A.Id=R.id LEFT JOIN UserDatas ON A.UserDataKeyId=UserDatas.UserDataKeyId AND UserDatas.UserId=(SELECT user_id FROM args)ORDER BY(A.DateCreated IS NULL)ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)ASC LIMIT CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN(SELECT row_limit FROM args)ELSE 0 END)UNION ALL SELECT * FROM(";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_5[] = "(SELECT user_id FROM args)";
+static const char EMBY_MIXED_LATEST_BOTH_BOUND_TPL_6[] = "CASE WHEN(SELECT use_rewrite FROM args)IS TRUE THEN 0 ELSE(SELECT row_limit FROM args)END)";
 
 typedef enum emby_match_result {
     EMBY_MATCH_MISS = 0,
@@ -974,7 +1025,10 @@ typedef struct emby_rewrite_candidate {
     size_t rewrite_len;
     obs_rewrite_mode mode;
     int expected_bind_count;
-    int require_mixed_acceptance;
+    int expected_column_count;
+    const char *date_index_name;
+    const char *group_index_name;
+    int require_latest_acceptance;
 } emby_rewrite_candidate;
 
 static int emby_find_bytes_after(
@@ -1112,7 +1166,7 @@ static int emby_parse_trailing_integer_or_parameter(
     return tok.type == FTS_LEX_TOK_PARAM || emby_validate_integer_slot(sql, slot);
 }
 
-static int emby_mixed_bind_slots_valid(
+static int emby_latest_bind_slots_valid(
     const char *sql,
     size_t len,
     const emby_span *user_slot,
@@ -1130,7 +1184,8 @@ static int emby_mixed_bind_slots_valid(
         if (tok.type == FTS_LEX_TOK_ERROR) return 0;
         if (tok.type == FTS_LEX_TOK_EOF) break;
         if (tok.type != FTS_LEX_TOK_PARAM) continue;
-        user_match = tok.start == user_slot->start && tok.end == user_slot->end;
+        user_match = user_slot && tok.start == user_slot->start &&
+                     tok.end == user_slot->end;
         limit_match = tok.start == limit_slot->start && tok.end == limit_slot->end;
         if ((!user_match && !limit_match) || tok.end != tok.start + 1 ||
             sql[tok.start] != '?') {
@@ -1183,6 +1238,39 @@ static int emby_projection_has_rejected_ident(
         prev_prev = prev;
         prev = tok;
     }
+}
+
+static int emby_projection_column_count(
+    const char *sql,
+    const emby_span *projection,
+    int *out_count
+) {
+    fts_lex lx;
+    int count = 1;
+    int depth = 0;
+    int saw_token = 0;
+
+    fts_lex_init(&lx, sql, projection->end, FTS_LEX_PARAM_NUMBERED_OR_NAMED);
+    lx.pos = projection->start;
+    for (;;) {
+        fts_lex_token tok = fts_lex_next_token(&lx);
+        if (tok.type == FTS_LEX_TOK_ERROR) return 0;
+        if (tok.type == FTS_LEX_TOK_EOF || tok.start >= projection->end) break;
+        saw_token = 1;
+        if (tok.type != FTS_LEX_TOK_SYMBOL) continue;
+        if (tok.symbol == '(') {
+            depth++;
+        } else if (tok.symbol == ')') {
+            if (depth == 0) return 0;
+            depth--;
+        } else if (tok.symbol == ',' && depth == 0) {
+            if (count == INT_MAX) return 0;
+            count++;
+        }
+    }
+    if (!saw_token || depth != 0) return 0;
+    *out_count = count;
+    return 1;
 }
 
 static emby_match_result emby_build_splice_candidate(
@@ -1847,10 +1935,17 @@ static int emby_find_latest_ancestor_slot(
     slot->end = select_anchor->start;
     emby_span_rtrim(zSql, slot);
     *sub_reason = "ancestor_slot";
-    return scalar ? (emby_validate_integer_slot(zSql, slot) ||
-                     (slot->end - slot->start == 2 &&
-                      memcmp(zSql + slot->start, "-1", 2) == 0))
-                  : validate_numeric_slot(zSql, slot);
+    if (scalar) {
+        if (!emby_validate_integer_slot(zSql, slot) &&
+            !(slot->end - slot->start == 2 &&
+              memcmp(zSql + slot->start, "-1", 2) == 0)) {
+            return 0;
+        }
+    } else if (!validate_numeric_slot(zSql, slot)) {
+        return 0;
+    }
+    *sub_reason = "ancestor_json";
+    return emby_latest_ancestor_json_safe(zSql, slot, scalar);
 }
 
 static emby_match_result emby_match_episodes_latest(
@@ -1867,10 +1962,14 @@ static emby_match_result emby_match_episodes_latest(
     emby_span projection;
     emby_span user_id;
     emby_span limit_slot;
-    emby_piece pieces[8];
+    emby_span vendor_before_limit;
+    emby_piece pieces[12];
     emby_latest_index_state index_state;
     const char *sub_reason;
     size_t limit;
+    size_t piece_count;
+    int bind_count = 0;
+    int limit_is_parameter;
 
     if (!find_unique_token_after(zSql, scan_len, 0, EMBY_TYPE_EPISODES_LATEST, &a1)) {
         return EMBY_MATCH_MISS;
@@ -1920,19 +2019,24 @@ static emby_match_result emby_match_episodes_latest(
             OBS_MODE_EMBY_EPISODES_LATEST, "user_slot", zSql, scan_len
         );
     }
-    if (!emby_parse_trailing_integer(zSql, scan_len, a4.end, &limit_slot)) {
+    if (!emby_parse_trailing_integer_or_parameter(
+            zSql, scan_len, a4.end, &limit_slot
+        )) {
         return emby_capture_miss(
             db, 1, OBS_MISS_CAPTURE,
             OBS_MODE_EMBY_EPISODES_LATEST, "limit", zSql, scan_len
         );
     }
-    if (!emby_latest_limit_supported(zSql, &limit_slot)) {
+    limit_is_parameter = emby_span_is_parameter_token(zSql, scan_len, &limit_slot);
+    if (!limit_is_parameter && !emby_latest_limit_supported(zSql, &limit_slot)) {
         return emby_capture_miss(
             db, 1, OBS_MISS_OUT_OF_SCOPE,
             OBS_MODE_EMBY_EPISODES_LATEST, "limit_unsupported", zSql, scan_len
         );
     }
-    if (emby_statement_has_bind_parameter(zSql, scan_len)) {
+    if (!emby_latest_bind_slots_valid(
+            zSql, scan_len, NULL, &limit_slot, &bind_count
+        ) || bind_count != limit_is_parameter) {
         return emby_capture_miss(
             db, 1, OBS_MISS_OUT_OF_SCOPE,
             OBS_MODE_EMBY_EPISODES_LATEST, "bind", zSql, scan_len
@@ -1950,25 +2054,38 @@ static emby_match_result emby_match_episodes_latest(
         return EMBY_MATCH_MISS;
     }
 
-    pieces[0].lit = EMBY_LATEST_TPL_0;
-    pieces[0].slot = &l1;
-    pieces[1].lit = EMBY_LATEST_TPL_1;
-    pieces[1].slot = &user_id;
-    pieces[2].lit = EMBY_LATEST_TPL_2;
-    pieces[2].slot = &l1;
-    pieces[3].lit = EMBY_LATEST_TPL_3;
-    pieces[3].slot = &user_id;
-    pieces[4].lit = EMBY_LATEST_TPL_4;
-    pieces[4].slot = &limit_slot;
-    pieces[5].lit = EMBY_LATEST_TPL_5;
-    pieces[5].slot = &projection;
-    pieces[6].lit = EMBY_LATEST_TPL_6;
-    pieces[6].slot = &user_id;
-    pieces[7].lit = EMBY_LATEST_TPL_7;
-    pieces[7].slot = &limit_slot;
+    if (limit_is_parameter) {
+        vendor_before_limit.start = 0;
+        vendor_before_limit.end = limit_slot.start;
+        pieces[0] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_0, &limit_slot};
+        pieces[1] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_1, &l1};
+        pieces[2] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_2, &user_id};
+        pieces[3] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_3, &user_id};
+        pieces[4] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_4, &user_id};
+        pieces[5] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_5, &projection};
+        pieces[6] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_6, &user_id};
+        pieces[7] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_7, &vendor_before_limit};
+        pieces[8] = (emby_piece){EMBY_EPISODES_LATEST_BOUND_TPL_8, NULL};
+        piece_count = 9;
+    } else {
+        pieces[0] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_0, &l1};
+        pieces[1] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_1, &user_id};
+        pieces[2] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_2, &limit_slot};
+        pieces[3] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_3, &limit_slot};
+        pieces[4] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_4, &limit_slot};
+        pieces[5] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_5, &user_id};
+        pieces[6] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_6, &limit_slot};
+        pieces[7] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_7, &user_id};
+        pieces[8] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_8, &limit_slot};
+        pieces[9] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_9, &projection};
+        pieces[10] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_10, &user_id};
+        pieces[11] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_11, &limit_slot};
+        piece_count = 12;
+    }
     candidate->mode = OBS_MODE_EMBY_EPISODES_LATEST;
-    candidate->sql = emby_build_pieces(zSql, pieces, sizeof(pieces) / sizeof(pieces[0]),
-                                       &candidate->rewrite_len);
+    candidate->sql = emby_build_pieces(
+        zSql, pieces, piece_count, &candidate->rewrite_len
+    );
     if (!candidate->sql) return EMBY_MATCH_BUILD_FAILED;
     limit = (size_t)sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, -1);
     if (candidate->rewrite_len > limit || candidate->rewrite_len > (size_t)INT_MAX) {
@@ -1976,6 +2093,20 @@ static emby_match_result emby_match_episodes_latest(
         candidate->sql = NULL;
         return EMBY_MATCH_BUILD_FAILED;
     }
+    if (!emby_projection_column_count(
+            zSql, &projection, &candidate->expected_column_count
+        )) {
+        free(candidate->sql);
+        candidate->sql = NULL;
+        return emby_capture_miss(
+            db, 1, OBS_MISS_CAPTURE,
+            OBS_MODE_EMBY_EPISODES_LATEST, "projection", zSql, scan_len
+        );
+    }
+    candidate->expected_bind_count = bind_count;
+    candidate->date_index_name = EMBY_LATEST_EPISODES_DCN_GK_INDEX_NAME;
+    candidate->group_index_name = EMBY_LATEST_INDEX_NAME;
+    candidate->require_latest_acceptance = 1;
     candidate->scan_out_len = candidate->rewrite_len;
     return EMBY_MATCH_BUILT;
 }
@@ -1994,10 +2125,14 @@ static emby_match_result emby_match_movies_latest(
     emby_span projection;
     emby_span user_id;
     emby_span limit_slot;
-    emby_piece pieces[8];
+    emby_span vendor_before_limit;
+    emby_piece pieces[12];
     emby_latest_index_state index_state;
     const char *sub_reason;
     size_t limit;
+    size_t piece_count;
+    int bind_count = 0;
+    int limit_is_parameter;
 
     if (!find_unique_token_after(zSql, scan_len, 0, EMBY_TYPE_MOVIES_LATEST, &type_gate)) {
         return EMBY_MATCH_MISS;
@@ -2045,19 +2180,24 @@ static emby_match_result emby_match_movies_latest(
             OBS_MODE_EMBY_MOVIES_LATEST, "user_slot", zSql, scan_len
         );
     }
-    if (!emby_parse_trailing_integer(zSql, scan_len, a4.end, &limit_slot)) {
+    if (!emby_parse_trailing_integer_or_parameter(
+            zSql, scan_len, a4.end, &limit_slot
+        )) {
         return emby_capture_miss(
             db, 1, OBS_MISS_CAPTURE,
             OBS_MODE_EMBY_MOVIES_LATEST, "limit", zSql, scan_len
         );
     }
-    if (!emby_latest_limit_supported(zSql, &limit_slot)) {
+    limit_is_parameter = emby_span_is_parameter_token(zSql, scan_len, &limit_slot);
+    if (!limit_is_parameter && !emby_latest_limit_supported(zSql, &limit_slot)) {
         return emby_capture_miss(
             db, 1, OBS_MISS_OUT_OF_SCOPE,
             OBS_MODE_EMBY_MOVIES_LATEST, "limit_unsupported", zSql, scan_len
         );
     }
-    if (emby_statement_has_bind_parameter(zSql, scan_len)) {
+    if (!emby_latest_bind_slots_valid(
+            zSql, scan_len, NULL, &limit_slot, &bind_count
+        ) || bind_count != limit_is_parameter) {
         return emby_capture_miss(
             db, 1, OBS_MISS_OUT_OF_SCOPE,
             OBS_MODE_EMBY_MOVIES_LATEST, "bind", zSql, scan_len
@@ -2075,25 +2215,38 @@ static emby_match_result emby_match_movies_latest(
         return EMBY_MATCH_MISS;
     }
 
-    pieces[0].lit = EMBY_MOVIES_LATEST_TPL_0;
-    pieces[0].slot = &l1;
-    pieces[1].lit = EMBY_MOVIES_LATEST_TPL_1;
-    pieces[1].slot = &user_id;
-    pieces[2].lit = EMBY_MOVIES_LATEST_TPL_2;
-    pieces[2].slot = &l1;
-    pieces[3].lit = EMBY_MOVIES_LATEST_TPL_3;
-    pieces[3].slot = &user_id;
-    pieces[4].lit = EMBY_MOVIES_LATEST_TPL_4;
-    pieces[4].slot = &limit_slot;
-    pieces[5].lit = EMBY_MOVIES_LATEST_TPL_5;
-    pieces[5].slot = &projection;
-    pieces[6].lit = EMBY_MOVIES_LATEST_TPL_6;
-    pieces[6].slot = &user_id;
-    pieces[7].lit = EMBY_MOVIES_LATEST_TPL_7;
-    pieces[7].slot = &limit_slot;
+    if (limit_is_parameter) {
+        vendor_before_limit.start = 0;
+        vendor_before_limit.end = limit_slot.start;
+        pieces[0] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_0, &limit_slot};
+        pieces[1] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_1, &l1};
+        pieces[2] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_2, &user_id};
+        pieces[3] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_3, &user_id};
+        pieces[4] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_4, &user_id};
+        pieces[5] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_5, &projection};
+        pieces[6] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_6, &user_id};
+        pieces[7] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_7, &vendor_before_limit};
+        pieces[8] = (emby_piece){EMBY_MOVIES_LATEST_BOUND_TPL_8, NULL};
+        piece_count = 9;
+    } else {
+        pieces[0] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_0, &l1};
+        pieces[1] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_1, &user_id};
+        pieces[2] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_2, &limit_slot};
+        pieces[3] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_3, &limit_slot};
+        pieces[4] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_4, &limit_slot};
+        pieces[5] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_5, &user_id};
+        pieces[6] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_6, &limit_slot};
+        pieces[7] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_7, &user_id};
+        pieces[8] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_8, &limit_slot};
+        pieces[9] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_9, &projection};
+        pieces[10] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_10, &user_id};
+        pieces[11] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_11, &limit_slot};
+        piece_count = 12;
+    }
     candidate->mode = OBS_MODE_EMBY_MOVIES_LATEST;
-    candidate->sql = emby_build_pieces(zSql, pieces, sizeof(pieces) / sizeof(pieces[0]),
-                                       &candidate->rewrite_len);
+    candidate->sql = emby_build_pieces(
+        zSql, pieces, piece_count, &candidate->rewrite_len
+    );
     if (!candidate->sql) return EMBY_MATCH_BUILD_FAILED;
     limit = (size_t)sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, -1);
     if (candidate->rewrite_len > limit || candidate->rewrite_len > (size_t)INT_MAX) {
@@ -2101,6 +2254,20 @@ static emby_match_result emby_match_movies_latest(
         candidate->sql = NULL;
         return EMBY_MATCH_BUILD_FAILED;
     }
+    if (!emby_projection_column_count(
+            zSql, &projection, &candidate->expected_column_count
+        )) {
+        free(candidate->sql);
+        candidate->sql = NULL;
+        return emby_capture_miss(
+            db, 1, OBS_MISS_CAPTURE,
+            OBS_MODE_EMBY_MOVIES_LATEST, "projection", zSql, scan_len
+        );
+    }
+    candidate->expected_bind_count = bind_count;
+    candidate->date_index_name = EMBY_LATEST_MOVIES_INDEX_NAME;
+    candidate->group_index_name = EMBY_LATEST_MOVIES_PUK_DC_INDEX_NAME;
+    candidate->require_latest_acceptance = 1;
     candidate->scan_out_len = candidate->rewrite_len;
     return EMBY_MATCH_BUILT;
 }
@@ -2120,11 +2287,15 @@ static emby_match_result emby_match_mixed_latest(
     emby_span projection;
     emby_span user_id;
     emby_span limit_slot;
-    emby_piece pieces[6];
+    emby_span vendor_before_limit;
+    emby_span vendor_before_user;
+    emby_span vendor_between_user_and_limit;
+    emby_piece pieces[12];
     emby_latest_index_state index_state;
     const char *sub_reason;
     size_t limit;
     size_t projection_len;
+    size_t piece_count;
     int bind_count = 0;
     int user_is_parameter;
     int limit_is_parameter;
@@ -2199,7 +2370,7 @@ static emby_match_result emby_match_mixed_latest(
     user_id.end = tail_anchor.start;
     emby_span_rtrim(zSql, &user_id);
     user_is_parameter = emby_span_is_parameter_token(zSql, scan_len, &user_id);
-    if (!emby_validate_integer_slot(zSql, &user_id) && !user_is_parameter) {
+    if (!user_is_parameter && !emby_validate_integer_slot(zSql, &user_id)) {
         return emby_capture_miss(
             db, 1, OBS_MISS_CAPTURE,
             OBS_MODE_EMBY_MIXED_LATEST, "user_slot", zSql, scan_len
@@ -2214,16 +2385,15 @@ static emby_match_result emby_match_mixed_latest(
         );
     }
     limit_is_parameter = emby_span_is_parameter_token(zSql, scan_len, &limit_slot);
-    if (!limit_is_parameter &&
-        (limit_slot.end - limit_slot.start != 1 || zSql[limit_slot.start] != '3')) {
+    if (!limit_is_parameter && !emby_latest_limit_supported(zSql, &limit_slot)) {
         return emby_capture_miss(
             db, 1, OBS_MISS_OUT_OF_SCOPE,
             OBS_MODE_EMBY_MIXED_LATEST, "limit_unsupported", zSql, scan_len
         );
     }
-    if (!emby_mixed_bind_slots_valid(
+    if (!emby_latest_bind_slots_valid(
             zSql, scan_len, &user_id, &limit_slot, &bind_count
-        )) {
+        ) || bind_count != user_is_parameter + limit_is_parameter) {
         return emby_capture_miss(
             db, 1, OBS_MISS_OUT_OF_SCOPE,
             OBS_MODE_EMBY_MIXED_LATEST, "bind", zSql, scan_len
@@ -2241,24 +2411,58 @@ static emby_match_result emby_match_mixed_latest(
         return EMBY_MATCH_MISS;
     }
 
+    if (!user_is_parameter && !limit_is_parameter) {
+        pieces[0] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_0, &ancestors};
+        pieces[1] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_1, &user_id};
+        pieces[2] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_2, &limit_slot};
+        pieces[3] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_3, &limit_slot};
+        pieces[4] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_4, &limit_slot};
+        pieces[5] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_5, &user_id};
+        pieces[6] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_6, &limit_slot};
+        pieces[7] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_7, &user_id};
+        pieces[8] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_8, &limit_slot};
+        pieces[9] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_9, &projection};
+        pieces[10] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_10, &user_id};
+        pieces[11] = (emby_piece){EMBY_MIXED_LATEST_LITERAL_TPL_11, &limit_slot};
+        piece_count = 12;
+    } else if (user_is_parameter && !limit_is_parameter) {
+        pieces[0] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_0, &user_id};
+        pieces[1] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_1, &ancestors};
+        pieces[2] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_2, &limit_slot};
+        pieces[3] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_3, &limit_slot};
+        pieces[4] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_4, &limit_slot};
+        pieces[5] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_5, &limit_slot};
+        pieces[6] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_6, &limit_slot};
+        pieces[7] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_7, &projection};
+        pieces[8] = (emby_piece){EMBY_MIXED_LATEST_USER_BOUND_TPL_8, &limit_slot};
+        piece_count = 9;
+    } else if (!user_is_parameter && limit_is_parameter) {
+        vendor_before_limit.start = 0;
+        vendor_before_limit.end = limit_slot.start;
+        pieces[0] = (emby_piece){EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_0, &user_id};
+        pieces[1] = (emby_piece){EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_1, &limit_slot};
+        pieces[2] = (emby_piece){EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_2, &ancestors};
+        pieces[3] = (emby_piece){EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_3, &projection};
+        pieces[4] = (emby_piece){EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_4, &vendor_before_limit};
+        pieces[5] = (emby_piece){EMBY_MIXED_LATEST_LIMIT_BOUND_TPL_5, NULL};
+        piece_count = 6;
+    } else {
+        vendor_before_user.start = 0;
+        vendor_before_user.end = user_id.start;
+        vendor_between_user_and_limit.start = user_id.end;
+        vendor_between_user_and_limit.end = limit_slot.start;
+        pieces[0] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_0, &user_id};
+        pieces[1] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_1, &limit_slot};
+        pieces[2] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_2, &ancestors};
+        pieces[3] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_3, &projection};
+        pieces[4] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_4, &vendor_before_user};
+        pieces[5] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_5, &vendor_between_user_and_limit};
+        pieces[6] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_6, NULL};
+        piece_count = 7;
+    }
     candidate->mode = OBS_MODE_EMBY_MIXED_LATEST;
-    candidate->expected_bind_count = bind_count;
-    candidate->require_mixed_acceptance = 1;
-    pieces[0].lit = EMBY_MIXED_LATEST_TPL_0;
-    pieces[0].slot = &user_id;
-    pieces[1].lit = EMBY_MIXED_LATEST_TPL_1;
-    pieces[1].slot = &limit_slot;
-    pieces[2].lit = EMBY_MIXED_LATEST_TPL_2;
-    pieces[2].slot = &ancestors;
-    pieces[3].lit = EMBY_MIXED_LATEST_TPL_3;
-    pieces[3].slot = &ancestors;
-    pieces[4].lit = EMBY_MIXED_LATEST_TPL_4;
-    pieces[4].slot = &projection;
-    pieces[5].lit = EMBY_MIXED_LATEST_TPL_5;
-    pieces[5].slot = NULL;
     candidate->sql = emby_build_pieces(
-        zSql, pieces, sizeof(pieces) / sizeof(pieces[0]),
-        &candidate->rewrite_len
+        zSql, pieces, piece_count, &candidate->rewrite_len
     );
     if (!candidate->sql) return EMBY_MATCH_BUILD_FAILED;
     limit = (size_t)sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, -1);
@@ -2267,6 +2471,11 @@ static emby_match_result emby_match_mixed_latest(
         candidate->sql = NULL;
         return EMBY_MATCH_BUILD_FAILED;
     }
+    candidate->expected_bind_count = bind_count;
+    candidate->expected_column_count = 19;
+    candidate->date_index_name = EMBY_LATEST_MIXED_DCN_GK_INDEX_NAME;
+    candidate->group_index_name = EMBY_LATEST_MIXED_GK_DC_INDEX_NAME;
+    candidate->require_latest_acceptance = 1;
     candidate->scan_out_len = candidate->rewrite_len;
     return EMBY_MATCH_BUILT;
 }
@@ -2383,7 +2592,7 @@ static int emby_count_bytes(const char *text, const char *needle) {
     return count;
 }
 
-static emby_candidate_acceptance emby_accept_mixed_candidate(
+static emby_candidate_acceptance emby_accept_latest_candidate(
     sqlite3_stmt *stmt,
     const emby_rewrite_candidate *candidate
 ) {
@@ -2400,11 +2609,12 @@ static emby_candidate_acceptance emby_accept_mixed_candidate(
             return EMBY_CANDIDATE_BIND_MISMATCH;
         }
     }
-    if (sqlite3_column_count(stmt) != 19) {
+    if (sqlite3_column_count(stmt) != candidate->expected_column_count) {
         return EMBY_CANDIDATE_COLUMN_MISMATCH;
     }
-    if (emby_count_bytes(candidate->sql, EMBY_LATEST_MIXED_DCN_GK_INDEX_NAME) != 1 ||
-        emby_count_bytes(candidate->sql, EMBY_LATEST_MIXED_GK_DC_INDEX_NAME) != 1) {
+    if (!candidate->date_index_name || !candidate->group_index_name ||
+        emby_count_bytes(candidate->sql, candidate->date_index_name) != 1 ||
+        emby_count_bytes(candidate->sql, candidate->group_index_name) != 1) {
         return EMBY_CANDIDATE_INDEX_MISMATCH;
     }
     return EMBY_CANDIDATE_ACCEPTED;
@@ -2561,8 +2771,8 @@ static int emby_slow_rewrite_prepare(
             kind, db, zSql, nByte, prepFlags, ppStmt, pzTail
         );
     }
-    if (candidate.require_mixed_acceptance) {
-        acceptance = emby_accept_mixed_candidate(*ppStmt, &candidate);
+    if (candidate.require_latest_acceptance) {
+        acceptance = emby_accept_latest_candidate(*ppStmt, &candidate);
         if (acceptance != EMBY_CANDIDATE_ACCEPTED) {
             obs_log_rewrite_skipped(
                 db, emby_candidate_acceptance_reason(acceptance), candidate.mode

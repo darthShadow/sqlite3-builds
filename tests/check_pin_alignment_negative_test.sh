@@ -19,6 +19,7 @@ stage_scratch() {
   scratch="$1"
   mkdir -p \
     "$scratch/tests" \
+    "$scratch/tests/fixtures/emby-fts-rewrite" \
     "$scratch/pins" \
     "$scratch/.github/workflows" \
     "$scratch/build" \
@@ -63,6 +64,19 @@ stage_scratch() {
   cp "$repo_root/tests/stmt_trace_smoke.c" "$scratch/tests/stmt_trace_smoke.c"
   cp "$repo_root/tests/plex_fts_rewrite_prepare_bench.c" "$scratch/tests/plex_fts_rewrite_prepare_bench.c"
   cp "$repo_root/tests/emby_fts_rewrite_prepare_bench.c" "$scratch/tests/emby_fts_rewrite_prepare_bench.c"
+  for fixture in \
+    latest-episodes-three-step-literal.sql \
+    latest-episodes-three-step-bound.sql \
+    latest-movies-three-step-literal.sql \
+    latest-movies-three-step-bound.sql \
+    latest-mixed-three-step-literal.sql \
+    latest-mixed-three-step-user-bound.sql \
+    latest-mixed-three-step-limit-bound.sql \
+    latest-mixed-three-step-both-bound.sql
+  do
+    cp "$repo_root/tests/fixtures/emby-fts-rewrite/$fixture" \
+      "$scratch/tests/fixtures/emby-fts-rewrite/$fixture"
+  done
   cp "$repo_root/docs/architecture.md" "$scratch/docs/architecture.md"
   cp "$repo_root/docs/architecture/build.md" "$scratch/docs/architecture/build.md"
   cp "$repo_root/docs/architecture/lsio-mods.md" "$scratch/docs/architecture/lsio-mods.md"
@@ -840,6 +854,227 @@ PY
         "$scratch/docs/runbooks/slow-query-investigation.md" >"$scratch/docs/runbooks/slow-query-investigation.md.tmp"
       mv "$scratch/docs/runbooks/slow-query-investigation.md.tmp" "$scratch/docs/runbooks/slow-query-investigation.md"
       ;;
+    latest-three-step-missing-fixture)
+      rm "$scratch/tests/fixtures/emby-fts-rewrite/latest-mixed-three-step-both-bound.sql"
+      ;;
+    latest-three-step-fixture-byte)
+      python3 - "$scratch/tests/fixtures/emby-fts-rewrite/latest-episodes-three-step-literal.sql" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+path.write_text(text.replace("WITH ids", "WITH bad_ids", 1))
+PY
+      ;;
+    latest-fixture-byte-episodes-bound|latest-fixture-byte-movies-literal|latest-fixture-byte-movies-bound|latest-fixture-byte-mixed-literal|latest-fixture-byte-mixed-user-bound|latest-fixture-byte-mixed-limit-bound|latest-fixture-byte-mixed-both-bound)
+      python3 - "$name" "$scratch/tests/fixtures/emby-fts-rewrite" <<'PY'
+from pathlib import Path
+import sys
+name = sys.argv[1]
+root = Path(sys.argv[2])
+files = {
+    "latest-fixture-byte-episodes-bound": "latest-episodes-three-step-bound.sql",
+    "latest-fixture-byte-movies-literal": "latest-movies-three-step-literal.sql",
+    "latest-fixture-byte-movies-bound": "latest-movies-three-step-bound.sql",
+    "latest-fixture-byte-mixed-literal": "latest-mixed-three-step-literal.sql",
+    "latest-fixture-byte-mixed-user-bound": "latest-mixed-three-step-user-bound.sql",
+    "latest-fixture-byte-mixed-limit-bound": "latest-mixed-three-step-limit-bound.sql",
+    "latest-fixture-byte-mixed-both-bound": "latest-mixed-three-step-both-bound.sql",
+}
+path = root / files[name]
+text = path.read_text()
+if "WITH" not in text:
+    raise SystemExit(f"{name} fixture missing")
+path.write_text(text.replace("WITH", "WITX", 1))
+PY
+      ;;
+    latest-three-step-source-byte)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = 'static const char EMBY_MOVIES_LATEST_LITERAL_TPL_0[] = "WITH ids'
+new = 'static const char EMBY_MOVIES_LATEST_LITERAL_TPL_0[] = "WITH bad_ids'
+if text.count(old) != 1:
+    raise SystemExit("movies literal template fixture missing")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    latest-piece-reorder)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+one = '        pieces[0] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_0, &l1};\n'
+two = '        pieces[1] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_1, &user_id};\n'
+if text.count(one) != 1 or text.count(two) != 1:
+    raise SystemExit("Episodes literal piece fixture missing")
+text = text.replace(one, '__LATEST_PIECE__\n', 1).replace(two, one, 1)
+path.write_text(text.replace('__LATEST_PIECE__\n', two, 1))
+PY
+      ;;
+    latest-piece-duplicate|latest-piece-inserted|latest-piece-missing|latest-piece-trailing-override)
+      python3 - "$name" "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+name = sys.argv[1]
+path = Path(sys.argv[2])
+text = path.read_text()
+lines = {
+    "duplicate": "        pieces[5] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_5, &user_id};\n",
+    "insert_after": "        pieces[11] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_11, &limit_slot};\n",
+    "missing": "        pieces[6] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_6, &limit_slot};\n",
+}
+for label, line in lines.items():
+    if text.count(line) != 1:
+        raise SystemExit(f"Episodes literal {label} fixture missing")
+if name == "latest-piece-duplicate":
+    old = lines["duplicate"]
+    new = old + old
+elif name == "latest-piece-inserted":
+    old = lines["duplicate"]
+    new = old + "        pieces[12] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_11, &limit_slot};\n"
+elif name == "latest-piece-missing":
+    old = lines["missing"]
+    new = ""
+else:
+    old = lines["insert_after"]
+    new = old + "        pieces[11] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_11, &user_id};\n"
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    latest-piece-member-override|latest-piece-cross-family-override)
+      python3 - "$name" "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+name = sys.argv[1]
+path = Path(sys.argv[2])
+text = path.read_text()
+anchor = "        pieces[11] = (emby_piece){EMBY_EPISODES_LATEST_LITERAL_TPL_11, &limit_slot};\n"
+mutations = {
+    "latest-piece-member-override": "        pieces[2].slot = &user_id;\n",
+    "latest-piece-cross-family-override": "        pieces[2] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_2, &user_id};\n",
+}
+if text.count(anchor) != 1:
+    raise SystemExit("Episodes literal trailing piece fixture missing")
+path.write_text(text.replace(anchor, anchor + mutations[name], 1))
+PY
+      ;;
+    latest-slot-swap)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '        pieces[2] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_2, &limit_slot};\n'
+new = '        pieces[2] = (emby_piece){EMBY_MOVIES_LATEST_LITERAL_TPL_2, &user_id};\n'
+if text.count(old) != 1:
+    raise SystemExit("movies literal slot fixture missing")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    latest-mixed-carrier-swap)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+user = '        pieces[0] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_0, &user_id};\n'
+limit = '        pieces[1] = (emby_piece){EMBY_MIXED_LATEST_BOTH_BOUND_TPL_1, &limit_slot};\n'
+if text.count(user) != 1 or text.count(limit) != 1:
+    raise SystemExit("mixed both-bound carrier fixture missing")
+text = text.replace(user, user.replace('&user_id', '&limit_slot'), 1)
+path.write_text(text.replace(limit, limit.replace('&limit_slot', '&user_id'), 1))
+PY
+      ;;
+    latest-mode-comment-only)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+start = text.index('static emby_match_result emby_match_episodes_latest(')
+end = text.index('static emby_match_result emby_match_movies_latest(', start)
+block = text[start:end]
+old = 'OBS_MODE_EMBY_EPISODES_LATEST'
+if block.count(old) < 1:
+    raise SystemExit("Episodes mode token fixture missing")
+block = block.replace(old, 'OBS_MODE_EMBY_MOVIES_LATEST /* OBS_MODE_EMBY_EPISODES_LATEST */', 1)
+path.write_text(text[:start] + block + text[end:])
+PY
+      ;;
+    latest-producer-total)
+      printf '%s\n' 'static int latest_extra_mode = OBS_MODE_EMBY_EPISODES_LATEST;' >> "$scratch/src/emby_fts_rewrite.c"
+      ;;
+    latest-helper-arity)
+      python3 - "$scratch/src/emby_fts_rewrite.c" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = 'static int emby_projection_column_count(\n    const char *sql,\n    const emby_span *projection,\n    int *out_count\n) {'
+new = 'static int emby_projection_column_count(\n    const char *sql,\n    const emby_span *projection,\n    int *out_count,\n    int unused\n) {'
+if text.count(old) != 1:
+    raise SystemExit("projection helper declaration fixture missing")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
+    latest-bound-guard|latest-bound-cap|latest-bound-vendor-arm|latest-bound-bind|latest-index-pin)
+      python3 - "$name" "$scratch/src/emby_fts_rewrite.c" \
+        "$scratch/tests/fixtures/emby-fts-rewrite/latest-episodes-three-step-bound.sql" <<'PY'
+from pathlib import Path
+import sys
+name = sys.argv[1]
+source = Path(sys.argv[2])
+fixture = Path(sys.argv[3])
+source_text = source.read_text()
+fixture_text = fixture.read_text()
+mutations = {
+    "latest-bound-guard": ("BETWEEN 1 AND 32", "BETWEEN 1 AND 32", "BETWEEN 1 AND 31"),
+    "latest-bound-cap": ("THEN 32 ELSE 0 END)SELECT", "THEN 32 ELSE 0 END)SELECT", "THEN 31 ELSE 0 END)SELECT"),
+    "latest-bound-vendor-arm": ("UNION ALL", "UNION ALL", "UNION"),
+    "latest-bound-bind": ('FROM(VALUES(";', "FROM(VALUES(?))", "__BIND__"),
+    "latest-index-pin": (
+        "idx_dshadow_emby_latest_episodes_dcn_gk",
+        "idx_dshadow_emby_latest_episodes_dcn_gk",
+        "idx_dshadow_emby_latest_episodes_dcn_bad",
+    ),
+}
+source_old, fixture_old, new = mutations[name]
+if source_old not in source_text or fixture_old not in fixture_text:
+    raise SystemExit(f"{name} fixture missing")
+if name == "latest-bound-bind":
+    source_new = 'FROM(VALUES(?";'
+    fixture_new = "FROM(VALUES(??))"
+elif name == "latest-index-pin":
+    split = source_text.index("static const char EMBY_EPISODES_LATEST_BOUND_TPL_0")
+    head, tail = source_text[:split], source_text[split:]
+    if source_old not in tail:
+        raise SystemExit("Episodes bound index template fixture missing")
+    source.write_text(head + tail.replace(source_old, new, 1))
+    fixture.write_text(fixture_text.replace(fixture_old, new, 1))
+    raise SystemExit(0)
+else:
+    source_new = fixture_new = new
+source.write_text(source_text.replace(source_old, source_new, 1))
+fixture.write_text(fixture_text.replace(fixture_old, fixture_new, 1))
+PY
+      ;;
+    latest-runbook-drift)
+      python3 - "$scratch/docs/runbooks/query-measure/families/emby-dashboard.sh" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+text = path.read_text()
+old = '      print $0 ";"\n'
+new = '      print "SELECT 0;"\n'
+if text.count(old) != 1:
+    raise SystemExit("dashboard renderer fixture missing")
+path.write_text(text.replace(old, new, 1))
+PY
+      ;;
     *)
       fail "unsupported failure case: $name"
       ;;
@@ -946,5 +1181,61 @@ assert_fails_with emby-readiness-production-ddl-drift \
   'Emby readiness index definition drift: idx_dshadow_emby_latest_episodes_dcn_gk'
 assert_fails_with emby-mixed-readiness-production-ddl-drift \
   'Emby readiness index definition drift: idx_dshadow_emby_latest_mixed_gk_dc'
+assert_fails_with latest-three-step-missing-fixture \
+  'Emby Latest tracked fixture missing: tests/fixtures/emby-fts-rewrite/latest-mixed-three-step-both-bound.sql'
+assert_fails_with latest-three-step-fixture-byte \
+  'Episodes Latest literal assembled candidate diverged from tracked fixture'
+assert_fails_with latest-fixture-byte-episodes-bound \
+  'Episodes Latest bound assembled candidate diverged from tracked fixture'
+assert_fails_with latest-fixture-byte-movies-literal \
+  'movies Latest literal fixture payload SHA-256 drift:'
+assert_fails_with latest-fixture-byte-movies-bound \
+  'movies Latest bound assembled candidate diverged from tracked fixture'
+assert_fails_with latest-fixture-byte-mixed-literal \
+  'mixed Latest literal assembled candidate diverged from tracked fixture'
+assert_fails_with latest-fixture-byte-mixed-user-bound \
+  'mixed Latest user-bound assembled candidate diverged from tracked fixture'
+assert_fails_with latest-fixture-byte-mixed-limit-bound \
+  'mixed Latest limit-bound assembled candidate diverged from tracked fixture'
+assert_fails_with latest-fixture-byte-mixed-both-bound \
+  'mixed Latest both-bound assembled candidate diverged from tracked fixture'
+assert_fails_with latest-three-step-source-byte \
+  'movies Latest literal assembled candidate diverged from tracked fixture'
+assert_fails_with latest-piece-reorder \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-piece-duplicate \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-piece-inserted \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-piece-missing \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-piece-trailing-override \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-piece-member-override \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-piece-cross-family-override \
+  'Emby Episodes Latest literal piece order active piece order invalid'
+assert_fails_with latest-slot-swap \
+  'Emby movies Latest literal piece order active piece order invalid'
+assert_fails_with latest-mixed-carrier-swap \
+  'Emby mixed Latest both-bound piece order active piece order invalid'
+assert_fails_with latest-mode-comment-only \
+  'Emby Episodes Latest producer manifest active-token gate invalid'
+assert_fails_with latest-producer-total \
+  'Emby producer token total drift: observed=65 expected=64'
+assert_fails_with latest-helper-arity \
+  'Emby Latest helper emby_projection_column_count active declaration arity drifted'
+assert_fails_with latest-bound-guard \
+  'ep_bound range count drift: token=BETWEEN 1 AND 32 observed=0 expected=1'
+assert_fails_with latest-bound-cap \
+  'ep_bound ranked cap count drift: token=THEN 32 ELSE 0 END)SELECT observed=0 expected=1'
+assert_fails_with latest-bound-vendor-arm \
+  'ep_bound vendor arm count drift: token=UNION ALL observed=0 expected=1'
+assert_fails_with latest-bound-bind \
+  'ep_bound bind count drift: token=? observed=2 expected=1'
+assert_fails_with latest-index-pin \
+  'ep_bound date index count drift: token=idx_dshadow_emby_latest_episodes_dcn_gk observed=0 expected=1'
+assert_fails_with latest-runbook-drift \
+  'Emby episodes-latest runbook SQL diverged from tracked literal fixture'
 
 printf 'negative pin-alignment checks passed\n'
