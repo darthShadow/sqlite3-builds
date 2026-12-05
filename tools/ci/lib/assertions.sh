@@ -303,6 +303,15 @@ assert_shadow_candidate() {
   reject_grep 'event=rewrite_applied' "$file" "FATAL: ${label} shadow candidate emitted rewrite_applied"
 }
 
+# Emby has no SQL client that loads its library, so a shadow_eligible Emby run is checked on its own log slice:
+# the mod chose shadow mode, the library announced it (once per EmbyServer process, so one or more records), and no rewrite was applied.
+assert_emby_shadow_run() {
+  local file="$1" label="$2"
+  require_grep 'mod=emby event=shadow-active' "$file" "FATAL: ${label} missing Emby shadow-active marker"
+  require_grep ' observability event=rewrite_shadow_mode state=on' "$file" "FATAL: ${label} missing rewrite_shadow_mode state=on record"
+  reject_grep 'event=rewrite_applied' "$file" "FATAL: ${label} Emby shadow run emitted rewrite_applied"
+}
+
 assert_smoke_coverage() {
   local expected="$1" observed="$2" ledger duplicate
   for ledger in "$expected" "$observed"; do

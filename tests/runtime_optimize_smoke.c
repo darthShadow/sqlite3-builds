@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -75,6 +77,7 @@ static int reset_runtime_env(void) {
     if (!safe_unsetenv("SQLITE3_DISABLE_SLOW_QUERY_EXPANDED_SQL")) ok = 0;
     if (!safe_unsetenv("SQLITE3_SLOW_QUERY_THRESHOLD_MS")) ok = 0;
     if (!safe_unsetenv("SQLITE3_SLOW_QUERY_EXPANDED_SQL_THRESHOLD_MS")) ok = 0;
+    if (!safe_unsetenv("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE")) ok = 0;
     return ok;
 }
 
@@ -2642,6 +2645,355 @@ static int run_internal_trace_suppression_child_case(void) {
     return ok;
 }
 
+/*
+ * The opt-in Plex app ANALYZE rewrite must leave runtime optimize's own
+ * ANALYZE main; alone. The fixture holds stale STAT1 and STAT4 rows built
+ * under a non-target basename, where the rewrite cannot fire, then renamed to
+ * the exact Plex basename. The application's bare ANALYZE keeps the stale
+ * rows (the gate is active on that connection); the FULL pass at close
+ * refreshes them. If FULL were rewritten it would reload the stale rows
+ * and the fresh connection would read them unchanged.
+ */
+#define APP_ANALYZE_FULL_LABEL "app-analyze-full-exemption"
+/*
+ * Each run creates its own directory with mkdtemp, so concurrent runs never
+ * share files, and removes only the files it created and that directory.
+ */
+#define APP_ANALYZE_FULL_DIR_TEMPLATE "/tmp/runtime-optimize-app-analyze.XXXXXX"
+#define APP_ANALYZE_FULL_VENDOR_NAME "not-target.db"
+#define APP_ANALYZE_FULL_TARGET_NAME "com.plexapp.plugins.library.db"
+static char app_analyze_full_dir[sizeof(APP_ANALYZE_FULL_DIR_TEMPLATE)];
+static char app_analyze_full_vendor_path[sizeof(app_analyze_full_dir) +
+                                         sizeof(APP_ANALYZE_FULL_VENDOR_NAME)];
+static char app_analyze_full_target_path[sizeof(app_analyze_full_dir) +
+                                         sizeof(APP_ANALYZE_FULL_TARGET_NAME)];
+#define APP_ANALYZE_FULL_VENDOR_PATH app_analyze_full_vendor_path
+#define APP_ANALYZE_FULL_TARGET_PATH app_analyze_full_target_path
+#define APP_ANALYZE_REWRITTEN_SQL "ANALYZE main.sqlite_stat4"
+
+typedef struct {
+    long long stat1_rows;
+    long long stat4_rows;
+    unsigned long long stat1_hash;
+    unsigned long long stat4_hash;
+    long long index_rows;
+} app_analyze_digest;
+
+static unsigned long long app_analyze_hash_text(
+    unsigned long long hash,
+    const char *text
+) {
+    size_t i;
+
+    if (!text) text = "(null)";
+    for (i = 0; text[i]; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= 1099511628211ULL;
+    }
+    hash ^= 0x1fu;
+    hash *= 1099511628211ULL;
+    return hash;
+}
+
+static int app_analyze_read_digest_rows(
+    sqlite3 *db,
+    const char *label,
+    const char *sql,
+    int columns,
+    long long *rows,
+    unsigned long long *hash,
+    long long *index_rows
+) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    int c;
+
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "FAIL [%s]: prepare stat digest rc=%d: %s\n",
+                label, rc, sqlite3_errmsg(db));
+        return 0;
+    }
+    *rows = 0;
+    *hash = 14695981039346656037ULL;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        (*rows)++;
+        for (c = 0; c < columns; c++) {
+            *hash = app_analyze_hash_text(
+                *hash, (const char *)sqlite3_column_text(stmt, c)
+            );
+        }
+        if (index_rows) {
+            const char *idx = (const char *)sqlite3_column_text(stmt, 1);
+            const char *stat = (const char *)sqlite3_column_text(stmt, 2);
+            if (idx && stat && strcmp(idx, "runtime_optimize_idx") == 0) {
+                *index_rows = atoll(stat);
+            }
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        fprintf(stderr, "FAIL [%s]: step stat digest rc=%d: %s\n",
+                label, rc, sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        return 0;
+    }
+    rc = sqlite3_finalize(stmt);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "FAIL [%s]: finalize stat digest rc=%d: %s\n",
+                label, rc, sqlite3_errmsg(db));
+        return 0;
+    }
+    return 1;
+}
+
+static int app_analyze_read_digest(
+    sqlite3 *db,
+    const char *label,
+    app_analyze_digest *out
+) {
+    memset(out, 0, sizeof(*out));
+    if (!app_analyze_read_digest_rows(
+            db, label,
+            "SELECT tbl, coalesce(idx,''), stat FROM sqlite_stat1 "
+            "ORDER BY 1, 2, 3",
+            3, &out->stat1_rows, &out->stat1_hash, &out->index_rows)) {
+        return 0;
+    }
+    return app_analyze_read_digest_rows(
+        db, label,
+        "SELECT tbl, coalesce(idx,''), neq, nlt, ndlt, hex(sample) "
+        "FROM sqlite_stat4 ORDER BY 1, 2, 6, 3, 4, 5",
+        6, &out->stat4_rows, &out->stat4_hash, NULL
+    );
+}
+
+static int app_analyze_read_digest_runtime_disabled(
+    sqlite3 *db,
+    const char *label,
+    app_analyze_digest *out
+) {
+    int ok = 1;
+
+    if (!disable_runtime_optimize()) return 0;
+    if (!app_analyze_read_digest(db, label, out)) ok = 0;
+    if (!enable_runtime_optimize()) ok = 0;
+    return ok;
+}
+
+static void app_analyze_remove_fixture(void) {
+    static const char *const suffixes[] = {"", "-wal", "-shm"};
+    size_t i;
+    char path[sizeof(app_analyze_full_target_path) + 8];
+
+    if (app_analyze_full_dir[0] == '\0') return;
+    for (i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        snprintf(path, sizeof(path), "%s%s", APP_ANALYZE_FULL_VENDOR_PATH, suffixes[i]);
+        (void)unlink(path);
+        snprintf(path, sizeof(path), "%s%s", APP_ANALYZE_FULL_TARGET_PATH, suffixes[i]);
+        (void)unlink(path);
+    }
+    (void)rmdir(app_analyze_full_dir);
+    app_analyze_full_dir[0] = '\0';
+}
+
+static int app_analyze_build_stale_fixture(void) {
+    sqlite3 *db = NULL;
+    char wal[sizeof(app_analyze_full_vendor_path) + 8];
+    int ok = 1;
+
+    memcpy(app_analyze_full_dir, APP_ANALYZE_FULL_DIR_TEMPLATE,
+           sizeof(APP_ANALYZE_FULL_DIR_TEMPLATE));
+    if (mkdtemp(app_analyze_full_dir) == NULL) {
+        fprintf(stderr, "FAIL [%s-fixture]: mkdtemp(%s) failed: %s\n",
+                APP_ANALYZE_FULL_LABEL, APP_ANALYZE_FULL_DIR_TEMPLATE,
+                strerror(errno));
+        app_analyze_full_dir[0] = '\0';
+        return 0;
+    }
+    snprintf(app_analyze_full_vendor_path, sizeof(app_analyze_full_vendor_path),
+             "%s/%s", app_analyze_full_dir, APP_ANALYZE_FULL_VENDOR_NAME);
+    snprintf(app_analyze_full_target_path, sizeof(app_analyze_full_target_path),
+             "%s/%s", app_analyze_full_dir, APP_ANALYZE_FULL_TARGET_NAME);
+    if (!disable_runtime_optimize()) return 0;
+    if (!open_db(APP_ANALYZE_FULL_VENDOR_PATH, RW_FLAGS, &db,
+                 APP_ANALYZE_FULL_LABEL "-fixture")) {
+        ok = 0;
+    }
+    if (ok && !seed_work(db, APP_ANALYZE_FULL_LABEL "-fixture", 3000)) ok = 0;
+    if (ok && !exec_sql(db, APP_ANALYZE_FULL_LABEL "-fixture-analyze", "ANALYZE;")) {
+        ok = 0;
+    }
+    if (ok && !exec_sql(
+            db, APP_ANALYZE_FULL_LABEL "-fixture-grow",
+            "INSERT INTO runtime_optimize_data(bucket, name) "
+            "SELECT bucket, name || '-b' FROM runtime_optimize_data;")) {
+        ok = 0;
+    }
+    if (db && !close_db(db, APP_ANALYZE_FULL_LABEL "-fixture")) ok = 0;
+    if (!safe_unsetenv("SQLITE3_DISABLE_RUNTIME_OPTIMIZE")) ok = 0;
+    if (!ok) return 0;
+    snprintf(wal, sizeof(wal), "%s-wal", APP_ANALYZE_FULL_VENDOR_PATH);
+    if (access(wal, F_OK) == 0) {
+        fprintf(stderr, "FAIL [%s-fixture]: %s remains after close\n",
+                APP_ANALYZE_FULL_LABEL, wal);
+        return 0;
+    }
+    if (rename(APP_ANALYZE_FULL_VENDOR_PATH, APP_ANALYZE_FULL_TARGET_PATH) != 0) {
+        fprintf(stderr, "FAIL [%s-fixture]: rename failed: %s\n",
+                APP_ANALYZE_FULL_LABEL, strerror(errno));
+        return 0;
+    }
+    return 1;
+}
+
+static int run_app_analyze_full_exemption_child_case(void) {
+    char output[32768];
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    app_analyze_digest stale;
+    app_analyze_digest after_app;
+    app_analyze_digest refreshed;
+    int rc;
+    int ok = 1;
+
+    if (!reset_runtime_env()) return 0;
+    /*
+     * The gate is cached on the first prepare of this process, so it holds its
+     * literal 0 before any SQLite call; reset_runtime_env() cleared it.
+     */
+    if (!safe_setenv("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", "0")) return 0;
+    if (!app_analyze_build_stale_fixture()) {
+        app_analyze_remove_fixture();
+        return 0;
+    }
+    if (!enable_runtime_optimize()) ok = 0;
+    if (ok && !open_db(APP_ANALYZE_FULL_TARGET_PATH, RW_FLAGS, &db,
+                       APP_ANALYZE_FULL_LABEL)) {
+        ok = 0;
+    }
+    if (ok && !app_analyze_read_digest_runtime_disabled(
+            db, APP_ANALYZE_FULL_LABEL "-stale", &stale)) {
+        ok = 0;
+    }
+    if (ok && (stale.index_rows != 3000 || stale.stat1_rows == 0 ||
+               stale.stat4_rows == 0)) {
+        fprintf(stderr,
+                "FAIL [%s-stale]: index_rows=%lld stat1_rows=%lld stat4_rows=%lld "
+                "expected index_rows=3000 and both stat tables populated\n",
+                APP_ANALYZE_FULL_LABEL, stale.index_rows,
+                stale.stat1_rows, stale.stat4_rows);
+        ok = 0;
+    }
+
+    /*
+     * Positive control: the application's own bare ANALYZE is rewritten. The
+     * statement runs inside the stderr capture, so its outcome is recorded
+     * and reported after the capture ends.
+     */
+    if (ok && !capture_stderr_begin(&capture, &saved_fd,
+                                    APP_ANALYZE_FULL_LABEL "-app")) {
+        ok = 0;
+    }
+    if (ok) {
+        char app_sql[128] = "";
+        int app_prepare_rc;
+        int app_step_ok = 0;
+        int app_finalize_rc;
+
+        app_prepare_rc = sqlite3_prepare_v2(db, "ANALYZE", -1, &stmt, NULL);
+        if (app_prepare_rc == SQLITE_OK) {
+            snprintf(app_sql, sizeof(app_sql), "%s", sqlite3_sql(stmt));
+            rc = sqlite3_step(stmt);
+            app_step_ok = rc == SQLITE_DONE;
+        }
+        app_finalize_rc = sqlite3_finalize(stmt);
+        stmt = NULL;
+        if (!capture_stderr_end(capture, saved_fd, output, sizeof(output),
+                                APP_ANALYZE_FULL_LABEL "-app")) {
+            ok = 0;
+        }
+        capture = NULL;
+        saved_fd = -1;
+        if (app_prepare_rc != SQLITE_OK) {
+            fprintf(stderr, "FAIL [%s-app]: prepare rc=%d: %s\n",
+                    APP_ANALYZE_FULL_LABEL, app_prepare_rc, sqlite3_errmsg(db));
+            ok = 0;
+        } else if (strcmp(app_sql, APP_ANALYZE_REWRITTEN_SQL) != 0) {
+            fprintf(stderr, "FAIL [%s-app]: sqlite3_sql=\"%s\" expected \"%s\"\n",
+                    APP_ANALYZE_FULL_LABEL, app_sql, APP_ANALYZE_REWRITTEN_SQL);
+            ok = 0;
+        } else if (!app_step_ok || app_finalize_rc != SQLITE_OK) {
+            fprintf(stderr, "FAIL [%s-app]: step done=%d finalize rc=%d\n",
+                    APP_ANALYZE_FULL_LABEL, app_step_ok, app_finalize_rc);
+            ok = 0;
+        }
+    }
+    if (ok && !assert_log_count(APP_ANALYZE_FULL_LABEL "-no-inline", output,
+                                "event=optimize_start", 0)) {
+        ok = 0;
+    }
+    if (ok && !app_analyze_read_digest_runtime_disabled(
+            db, APP_ANALYZE_FULL_LABEL "-after-app", &after_app)) {
+        ok = 0;
+    }
+    if (ok && (after_app.index_rows != stale.index_rows ||
+               after_app.stat1_hash != stale.stat1_hash ||
+               after_app.stat4_hash != stale.stat4_hash)) {
+        fprintf(stderr,
+                "FAIL [%s-after-app]: index_rows=%lld expected %lld; "
+                "the application's ANALYZE changed the stat tables\n",
+                APP_ANALYZE_FULL_LABEL, after_app.index_rows, stale.index_rows);
+        ok = 0;
+    }
+
+    /* The FULL pass at close runs the unrewritten ANALYZE main;. */
+    if (ok && !capture_stderr_begin(&capture, &saved_fd,
+                                    APP_ANALYZE_FULL_LABEL "-close")) {
+        ok = 0;
+    }
+    if (db && !close_db(db, APP_ANALYZE_FULL_LABEL)) ok = 0;
+    db = NULL;
+    if (capture &&
+        !capture_stderr_end(capture, saved_fd, output, sizeof(output),
+                            APP_ANALYZE_FULL_LABEL "-close")) {
+        ok = 0;
+    }
+    if (ok && !assert_optimize_log_fields(
+            APP_ANALYZE_FULL_LABEL "-close-start", output,
+            "optimize_start", "full")) {
+        ok = 0;
+    }
+    if (ok && !assert_optimize_log_fields(
+            APP_ANALYZE_FULL_LABEL "-close-done", output,
+            "optimize_done", "full")) {
+        ok = 0;
+    }
+
+    /* A fresh connection reads the same file and finds the stats refreshed. */
+    if (ok && !disable_runtime_optimize()) ok = 0;
+    if (ok && !open_db(APP_ANALYZE_FULL_TARGET_PATH, SQLITE_OPEN_READONLY, &db,
+                       APP_ANALYZE_FULL_LABEL "-fresh")) {
+        ok = 0;
+    }
+    if (ok && !app_analyze_read_digest(
+            db, APP_ANALYZE_FULL_LABEL "-fresh", &refreshed)) {
+        ok = 0;
+    }
+    if (db && !close_db(db, APP_ANALYZE_FULL_LABEL "-fresh")) ok = 0;
+    if (ok && (refreshed.index_rows != 6000 ||
+               refreshed.stat4_hash == stale.stat4_hash)) {
+        fprintf(stderr,
+                "FAIL [%s-fresh]: index_rows=%lld expected 6000 and a changed "
+                "STAT4 digest; the FULL pass did not refresh the stale rows\n",
+                APP_ANALYZE_FULL_LABEL, refreshed.index_rows);
+        ok = 0;
+    }
+    app_analyze_remove_fixture();
+    if (!reset_runtime_env()) ok = 0;
+    return ok;
+}
+
 static int run_non_target_case(void) {
     const char *path = "/tmp/runtime-optimize-nontarget.db";
     sqlite3 *db = NULL;
@@ -2984,6 +3336,25 @@ static int run_internal_trace_suppression_case(const char *self_path) {
     );
 }
 
+static int run_app_analyze_full_exemption_case(const char *self_path) {
+    const child_env env[] = {
+        {"SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", "0"},
+        {"SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "0"},
+        {"SQLITE3_SLOW_QUERY_THRESHOLD_MS", "0"},
+        {"SQLITE3_DISABLE_OBSERVABILITY", NULL},
+        {"SQLITE3_DISABLE_SLOW_QUERY", NULL},
+        {"SQLITE3_DISABLE_STMT_TRACE", NULL},
+    };
+
+    if (!sqlite3_compileoption_used("ENABLE_ICU")) {
+        printf("SKIP [%s]: ENABLE_ICU=0\n", APP_ANALYZE_FULL_LABEL);
+        return 1;
+    }
+    return run_child_process_case(
+        self_path, APP_ANALYZE_FULL_LABEL, env, sizeof(env) / sizeof(env[0])
+    );
+}
+
 static int run_named_child_case(const char *case_name) {
     if (strcmp(case_name, "forced-defer-threshold-zero") == 0) {
         return run_forced_defer_child_case();
@@ -2993,6 +3364,9 @@ static int run_named_child_case(const char *case_name) {
     }
     if (strcmp(case_name, "internal-trace-suppression") == 0) {
         return run_internal_trace_suppression_child_case();
+    }
+    if (strcmp(case_name, APP_ANALYZE_FULL_LABEL) == 0) {
+        return run_app_analyze_full_exemption_child_case();
     }
     fprintf(stderr, "unknown child case: %s\n", case_name);
     return 0;
@@ -3044,6 +3418,7 @@ int main(int argc, char **argv) {
     if (!run_zombie_close_v2_case()) failures++;
     if (!run_throttle_case()) failures++;
     if (!run_shutdown_reinit_case()) failures++;
+    if (!run_app_analyze_full_exemption_case(argv[0])) failures++;
 
     return failures == 0 ? 0 : 1;
 }

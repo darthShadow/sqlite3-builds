@@ -55,10 +55,10 @@ emitted record while retaining counters and correlation keys; unset, literal
 `0`, and every other value retain them. This control is cached once per
 process, is subordinate to the master observability gate, and does not gate
 rewriting. Plex modes are `fts+tag_type`, `guid+like-null`,
-`taggings+membership`, and `ondeck`. Emby modes are `fts+membership`,
-`fanout+resume`, `fanout+browse`, `fanout+favorites`, `fanout+people`,
-`fanout+links_search`, `fanout+resume_simple`, `fanout+similar`,
-`dashboard+episodes_latest`, `dashboard+movies_latest`, and
+`taggings+membership`, `ondeck`, and `analyze+stats_reload`. Emby modes are
+`fts+membership`, `fanout+resume`, `fanout+browse`, `fanout+favorites`,
+`fanout+people`, `fanout+links_search`, `fanout+resume_simple`,
+`fanout+similar`, `dashboard+episodes_latest`, `dashboard+movies_latest`, and
 `dashboard+mixed_latest`. No compatibility alias exists for the Episodes mode.
 
 Shadow mode emits `rewrite_shadowed` after a candidate matches and verifies but

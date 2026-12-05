@@ -72,6 +72,12 @@ It proves:
   and unclassifiable finalized-statement paths.
 - Runtime optimize's own statements are suppressed from STMT trace and
   slow-query logs.
+- Runtime optimize FULL's `ANALYZE main;` is never rewritten by the opt-in Plex
+  app ANALYZE rewrite (`app-analyze-full-exemption`, ICU build only; the generic
+  build prints an explicit `ENABLE_ICU=0` skip). On a stale-statistics fixture
+  at the Plex library basename, the app's bare `ANALYZE` first runs as the
+  rewritten reload and keeps the stale statistics, then FULL at close refreshes
+  them: a fresh connection reads the grown row count and a changed STAT4 digest.
 - The per-path cadence suppresses immediate repeated successful target attempts.
 - Runtime optimize still works after `sqlite3_shutdown()` and a later reopen.
 
@@ -170,6 +176,23 @@ It proves:
   two-bind/one-column contract.
 - On-Deck opt-in env behavior: literal `0` enabled, unset, literal `1`, and
   non-`0` disabled.
+- App-ANALYZE opt-in env behavior (`app-analyze-env-unset`,
+  `-env-one-disabled`, `-env-garbage-disabled`, `-env-zero-enabled`): literal
+  `0` enables, unset, literal `1`, and every other value disable. Phases check
+  the statements run and the stored STAT1 and STAT4 rows after each.
+- App-ANALYZE grammar (`app-analyze-grammar`): 67 input rows over all
+  three UTF-8 prepare entries and the `nByte` modes -1, length, and length plus
+  one. Each row compares `sqlite3_sql` and the tail offset against native
+  prepare of the same bytes on a non-target connection; a 263-byte padded
+  `ANALYZE` under `SQLITE_LIMIT_SQL_LENGTH=128` stays native
+  (`SQLITE_TOOBIG`) while the 7-byte form is rewritten.
+- App-ANALYZE fallback and attached-database behavior (`app-analyze-fallback`,
+  `app-analyze-attached`): a fresh database and a STAT1-only database fall back
+  to native `ANALYZE` and get statistics; bare `ANALYZE` with an attached
+  database prepares natively, while `ANALYZE main` with one is rewritten.
+- App-ANALYZE shadow mode (`app-analyze-shadow-log`, ICU only): the statement
+  runs natively, refreshes the statistics, and logs a
+  `rewrite_shadowed` record with `mode=analyze+stats_reload`.
 - taggings opt-out env behavior: unset, literal `0`, and non-`1` enabled;
   literal `1` disabled.
 - On-Deck Variant B threshold rewriting with the common On-Deck opt-in enabled.
@@ -231,7 +254,15 @@ It proves:
   anonymous parameter order,
   Type/guard/grammar/projection negatives, zero disabled/clean-miss probes,
   forced-index and 19-column acceptance, and tie-free full typed-byte identity
-  before and after `ANALYZE`. Structured EQP checks require the ancestor index,
+  before and after `ANALYZE`. One mixed Type negative (`A.Type=8`) is asserted
+  as an exact Episodes-Latest rewrite, never the mixed one. In the bind matrix,
+  the two bare-`?` LIMIT cells (Episodes and movies) are asserted as exact
+  bound rewrites; every other bind cell stays a negative. The `AncestorIds2`
+  fixture has the production shape (a `STRICT, without rowid` table keyed on
+  `(ItemId, AncestorId)`), and the mixed-identity profile adds
+  `idxAncestorIds2_1(AncestorId,ItemId)` and
+  `idxAncestorIds2_2(ItemId,AncestorId)`.
+  Structured EQP checks require `idxAncestorIds2_1`,
   family date-first walk, family group-first seek, final rowid lookup, DISTINCT
   sorter, no automatic index, and the movies-only last-term seek sorter. Its
   fixture separately exercises cross-type group
@@ -329,10 +360,13 @@ Mod bake smoke records an expected and observed `(server_id, configuration)`
 ledger and requires exact set equality. Supported rows run initial install and
 two restart checks. One amd64-only group-owner lane also proves that an operator shadow
 value of `0` becomes `1` before services. Shadow-eligible rows run a no-opt-in
-untouched check, shadow install, and two shadow restarts. Each shadow process
-runs a real rewrite candidate, requires `rewrite_shadowed` plus original STMT
-SQL, and rejects `rewrite_applied`. A same-database shadow-off control must
-expose rewritten SQL before the shadow result counts toward coverage.
+untouched check, shadow install, and two shadow restarts. Each Plex shadow
+process runs a real rewrite candidate, requires `rewrite_shadowed` plus original
+STMT SQL, and rejects `rewrite_applied`. A same-database shadow-off control must
+expose rewritten SQL before the shadow result counts toward coverage. The Emby
+image has no SQL client that loads the mod's library, so each Emby shadow run
+instead requires the `shadow-active` marker and a `rewrite_shadow_mode state=on`
+record in its log slice, and rejects `rewrite_applied`.
 
 ### `icu_smoke`
 

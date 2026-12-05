@@ -17,12 +17,12 @@ field contract and fail-closed validator rules, use
 
 | Input | Current value |
 |---|---|
-| SQLite version | `3530400` |
+| SQLite version | `3540100` |
 | SQLite release year | `2026` |
-| Amalgamation URL | `https://www.sqlite.org/2026/sqlite-amalgamation-3530400.zip` |
-| Amalgamation SHA3-256 | `628a44cfe82c66aed1ccbbe85a562d2e33ebe64b3288981ed76285612227934e` |
-| Full source URL | `https://www.sqlite.org/2026/sqlite-src-3530400.zip` |
-| Full source SHA3-256 | `b834d474b9b393d85a9e3ee4cc11f1329e007e9376a424ee740796f5c4bda3a8` |
+| Amalgamation URL | `https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip` |
+| Amalgamation SHA3-256 | `92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30` |
+| Full source URL | `https://www.sqlite.org/2026/sqlite-src-3540100.zip` |
+| Full source SHA3-256 | `877c6f4996ce7adb368686bce21638de9e3d91534832ad3d9d119037d1bc22ad` |
 | SQLite source id | See `SQLITE_SOURCE_ID` in `pins/versions.env`. |
 
 The current Plex library compatibility group pins ICU 69.1:
@@ -49,7 +49,7 @@ The build-image, toolchain key, and generic ABI-floor pins are:
 |---|---|
 | Generic Ubuntu base | `ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98` |
 | Ubuntu toolchain PPA key fingerprint | `60C317803A41BA51845E371A1E9377A2BA9EF27F` |
-| LSIO Alpine base | `ghcr.io/linuxserver/baseimage-alpine:3.23` |
+| LSIO Alpine base | `ghcr.io/linuxserver/baseimage-alpine:3.24` |
 | Generic glibc max | `2.27` |
 
 `BASEIMAGE_UBUNTU` and `CMAKE_*` build the content-addressed GHCR base image.
@@ -158,6 +158,18 @@ enumerates the pinned public `sqlite3` API exports from `sqlite3.h` plus
 `auto_extension_pmasz_cfg_rc`, and `sqlite3_enable_shared_cache`, then ends
 with `local: *;`.
 
+Before patching and compiling, every library build checks the pinned
+`sqlite3.h` against that script. A POSIX awk gate in the library precheck
+block of `build/Build.sh` fails the build, naming each missing symbol, when
+the header declares an `SQLITE_API` function or data symbol (`sqlite3_version`,
+`sqlite3_temp_directory`, `sqlite3_data_directory`) that the script's global
+section does not export. It also fails on an unparseable `SQLITE_API` line, an
+unrecognized script line, or a header with no `SQLITE_API` lines. It checks one
+direction only: a stale export left after an upstream removal passes. On
+success it prints `export gate: all <n> SQLITE_API declarations in sqlite3.h
+are exported` to stderr. `tests/check_build_sh_prechecks.sh` covers the failure
+paths.
+
 For `library`, it also applies `build/sqlite-amalgamation.patch` to the
 extracted SQLite amalgamation with `patch -p1` before compile. The patch
 renames the nine wrapped SQLite API definitions to hidden `*_real` symbols:
@@ -194,7 +206,7 @@ target filtering, and the TLS seam, and reaches runtime optimize through
 optimize logic. The CLI target does not run this patch and does not include
 observability, runtime optimize, or either FTS rewrite wrapper.
 
-`build/Build.sh:168-174` supplies `-I.` only. `/app/observability.c` includes
+`build/Build.sh:229-236` supplies `-I.` only. `/app/observability.c` includes
 `/app/observability.h` with a quoted include, and that header includes
 `rewrite_modes.h` with a quoted include, so lookup starts in `/app`.
 `rewrite_modes.h` creates no translation unit or exported symbol; `Build.sh`

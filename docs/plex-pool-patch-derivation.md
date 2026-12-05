@@ -45,6 +45,7 @@ support window.
 | `plex-1.43.1` | `ghcr.io/linuxserver/plex:1.43.1` | `icu69` | `supported` |
 | `plex-1.43.2` | `ghcr.io/linuxserver/plex:1.43.2` | `icu69` | `supported` |
 | `plex-1.43.4` | `ghcr.io/linuxserver/plex:1.43.4` | `icu69` | `shadow_eligible` |
+| `plex-1.43.6` | `ghcr.io/linuxserver/plex:1.43.6` | `icu69` | `shadow_eligible` |
 
 For each listed `server_id` and arch, the curated Plex detector trust-anchor
 SHAs live in `pins/runtime-baselines.tsv`. PMS has three exact runtime states:
@@ -96,13 +97,20 @@ These pool-size-2 sites are for a different database and must not be patched:
 | `plex-1.43.4` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x371d6d` | `0x372d6d` |
 | `plex-1.43.4` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xa2e618` | `0xa3e618` |
 | `plex-1.43.4` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x32e154` | `0x33e154` |
+| `plex-1.43.6` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xb7b1c1` | `0xb7c1c1` |
+| `plex-1.43.6` | `linux-x86_64-v2` / `linux-x86_64-v3` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x3812b9` | `0x3822b9` |
+| `plex-1.43.6` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Server` | `0xa730f8` | `0xa830f8` |
+| `plex-1.43.6` | `linux-arm64` | `/usr/lib/plexmediaserver/Plex Media Scanner` | `0x33c9d0` | `0x34c9d0` |
 
 Commit `a364758` re-derived the four `plex-1.43.2` exclusion rows from that
 version's pinned images. The four `plex-1.43.4` rows satisfy the
 VA-to-file-offset method above: each x86_64 VA equals its file offset plus
 `0x1000`, and each arm64 VA equals its file offset plus `0x10000`. The source
 of those virtual addresses is not recorded. A later re-derivation has nothing
-recorded against which to check them.
+recorded against which to check them. The four `plex-1.43.6` rows satisfy the
+same method (x86_64 VA = file offset + `0x1000`, arm64 VA = file offset +
+`0x10000`) and come from two independent derivations of the pinned 1.43.6
+images that agree byte-for-byte.
 
 ## Runtime Mechanism
 

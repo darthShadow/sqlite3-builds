@@ -8,6 +8,7 @@
     X(PLEX_GUID_LIKE, "plex", "guid+like-null", "plex_fts_rewrite", 0) \
     X(PLEX_TAGGINGS, "plex", "taggings+membership", "plex_fts_rewrite", 1) \
     X(PLEX_ONDECK, "plex", "ondeck", "plex_fts_rewrite", 1) \
+    X(PLEX_APP_ANALYZE, "plex", "analyze+stats_reload", "plex_fts_rewrite", 0) \
     X(EMBY_FTS, "emby", "fts+membership", "emby_fts_rewrite", 0) \
     X(EMBY_BROWSE, "emby", "fanout+browse", "emby_fts_rewrite", 0) \
     X(EMBY_FAVORITES, "emby", "fanout+favorites", "emby_fts_rewrite", 0) \

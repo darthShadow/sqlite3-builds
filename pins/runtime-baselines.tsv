@@ -71,6 +71,30 @@ pre	plex	plex-1.43.4	linux-arm64	target_sqlite	ghcr.io/linuxserver/plex:1.43.4	-
 pre	plex	plex-1.43.4	linux-arm64	plex_icu_linked:libicuucplex.so.69	ghcr.io/linuxserver/plex:1.43.4	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	-	-	-	94a0b8e8f0497a7dcf60f331c412dbeb652fd258628880618b2563c3824697d1
 pre	plex	plex-1.43.4	linux-arm64	plex_icu_linked:libicui18nplex.so.69	ghcr.io/linuxserver/plex:1.43.4	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	-	-	-	591919a8032e14b58f38083b5f17cb0b002c67a42b3b5c3432b5684d4ba67352
 pre	plex	plex-1.43.4	linux-arm64	plex_icu_linked:libicudataplex.so.69	ghcr.io/linuxserver/plex:1.43.4	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	-	-	-	a1781305d132b148f66c09762f0e6c4ae36d7b770916810d8d05b21907c84b14
+detect	plex	plex-1.43.6	linux-x86_64-v2	plex_pms:pristine	-	-	/usr/lib/plexmediaserver/Plex Media Server	-	-	-	a5503269199db05ac85013f19c7905b52487425c3786652d54ba047deb5adc8a
+detect	plex	plex-1.43.6	linux-x86_64-v2	plex_pms:patched	-	-	/usr/lib/plexmediaserver/Plex Media Server	-	-	-	158fee55a36c419316e0c06d4943d42808d94800a629a3745a61f7f229837da0
+detect	plex	plex-1.43.6	linux-x86_64-v2	plex_scanner:pristine	-	-	/usr/lib/plexmediaserver/Plex Media Scanner	-	-	-	76888e580c18f7df0ed68d1ef8eec300d2a4a286089513f5e94416dea31e4ac2
+detect	plex	plex-1.43.6	linux-x86_64-v2	plex_scanner:patched	-	-	/usr/lib/plexmediaserver/Plex Media Scanner	-	-	-	588ce120f915daf6476c68f9eed3ea1def377d9bcd0d51a05b2b7313b3cdfa1d
+pre	plex	plex-1.43.6	linux-x86_64-v2	target_sqlite	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libsqlite3.so	-	-	-	3167da04778495fb25f637e7d776d33777d2b4dd615ae1da2972e3141f8ecce2
+pre	plex	plex-1.43.6	linux-x86_64-v2	plex_icu_linked:libicuucplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	-	-	-	334fc45bdad2dd26e6412f421918c63c1f24233a73042fc1b24099d1f2249eb0
+pre	plex	plex-1.43.6	linux-x86_64-v2	plex_icu_linked:libicui18nplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	-	-	-	cbf8391f814220201145f5cffcc1ed4fdb760f63133dc4e153e51221035a6175
+pre	plex	plex-1.43.6	linux-x86_64-v2	plex_icu_linked:libicudataplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	-	-	-	bfdc147ddb6dbe21dc86ef2477383c47dcd64d77d68d5249618054c191ee95cf
+detect	plex	plex-1.43.6	linux-x86_64-v3	plex_pms:pristine	-	-	/usr/lib/plexmediaserver/Plex Media Server	-	-	-	a5503269199db05ac85013f19c7905b52487425c3786652d54ba047deb5adc8a
+detect	plex	plex-1.43.6	linux-x86_64-v3	plex_pms:patched	-	-	/usr/lib/plexmediaserver/Plex Media Server	-	-	-	158fee55a36c419316e0c06d4943d42808d94800a629a3745a61f7f229837da0
+detect	plex	plex-1.43.6	linux-x86_64-v3	plex_scanner:pristine	-	-	/usr/lib/plexmediaserver/Plex Media Scanner	-	-	-	76888e580c18f7df0ed68d1ef8eec300d2a4a286089513f5e94416dea31e4ac2
+detect	plex	plex-1.43.6	linux-x86_64-v3	plex_scanner:patched	-	-	/usr/lib/plexmediaserver/Plex Media Scanner	-	-	-	588ce120f915daf6476c68f9eed3ea1def377d9bcd0d51a05b2b7313b3cdfa1d
+pre	plex	plex-1.43.6	linux-x86_64-v3	target_sqlite	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libsqlite3.so	-	-	-	3167da04778495fb25f637e7d776d33777d2b4dd615ae1da2972e3141f8ecce2
+pre	plex	plex-1.43.6	linux-x86_64-v3	plex_icu_linked:libicuucplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	-	-	-	334fc45bdad2dd26e6412f421918c63c1f24233a73042fc1b24099d1f2249eb0
+pre	plex	plex-1.43.6	linux-x86_64-v3	plex_icu_linked:libicui18nplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	-	-	-	cbf8391f814220201145f5cffcc1ed4fdb760f63133dc4e153e51221035a6175
+pre	plex	plex-1.43.6	linux-x86_64-v3	plex_icu_linked:libicudataplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	-	-	-	bfdc147ddb6dbe21dc86ef2477383c47dcd64d77d68d5249618054c191ee95cf
+detect	plex	plex-1.43.6	linux-arm64	plex_pms:pristine	-	-	/usr/lib/plexmediaserver/Plex Media Server	-	-	-	8c1a4ee068682ae20558e4ce0cacd5f55ccfaeac9d2a152e890b890b19fdb16b
+detect	plex	plex-1.43.6	linux-arm64	plex_pms:patched	-	-	/usr/lib/plexmediaserver/Plex Media Server	-	-	-	21487adb65d2a56cdca38573dbe8770690ff63c3ef3285e4c1a4160d6b1a05f3
+detect	plex	plex-1.43.6	linux-arm64	plex_scanner:pristine	-	-	/usr/lib/plexmediaserver/Plex Media Scanner	-	-	-	d0f4d53da8f7c51ca329de511fce3fc9de7e8a41b5741dafee57a2c65acf0859
+detect	plex	plex-1.43.6	linux-arm64	plex_scanner:patched	-	-	/usr/lib/plexmediaserver/Plex Media Scanner	-	-	-	1d189791debdc2aa2fb8e026dfa99b4e36e6cd4572f8e98e0601046e30dc671c
+pre	plex	plex-1.43.6	linux-arm64	target_sqlite	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libsqlite3.so	-	-	-	391522bbe940accd4fcec79da5e2f0368a8215c736d6abd2f45f69f8bba49769
+pre	plex	plex-1.43.6	linux-arm64	plex_icu_linked:libicuucplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	-	-	-	7ce042c44eba2f68239d53f5a88db6a3eeb8e85de0e3deb181e89df8d8637b28
+pre	plex	plex-1.43.6	linux-arm64	plex_icu_linked:libicui18nplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	-	-	-	4ee361ced8f4150841953355a01435f950789fdeeff7c3d33549f198f33bec91
+pre	plex	plex-1.43.6	linux-arm64	plex_icu_linked:libicudataplex.so.69	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	-	-	-	b0b3fdbf341d06b261e9571911429750175dd147155738d82939b4f5a9979e8a
 icu-runtime	plex	plex-1.43.1	linux-x86_64-v2	-	ghcr.io/linuxserver/plex:1.43.1	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	icu69	linked	libicuucplex.so.69	3ef38b59abc2b1de8337bec9974249da004adbfae5db2320e3988b4b195590a8
 icu-runtime	plex	plex-1.43.1	linux-x86_64-v2	-	ghcr.io/linuxserver/plex:1.43.1	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	icu69	linked	libicui18nplex.so.69	e1ec29ebb1f9c939e71e0888fcf22aa74cc2a8185dc083df7ef0b92a4893c24c
 icu-runtime	plex	plex-1.43.1	linux-x86_64-v2	-	ghcr.io/linuxserver/plex:1.43.1	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	icu69	linked	libicudataplex.so.69	d010a5dcdfd87a29c780759dd52edc20547805fa8f648b73b6e44ec1fcc70d93
@@ -98,6 +122,15 @@ icu-runtime	plex	plex-1.43.4	linux-x86_64-v3	-	ghcr.io/linuxserver/plex:1.43.4	-
 icu-runtime	plex	plex-1.43.4	linux-arm64	-	ghcr.io/linuxserver/plex:1.43.4	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	icu69	linked	libicuucplex.so.69	94a0b8e8f0497a7dcf60f331c412dbeb652fd258628880618b2563c3824697d1
 icu-runtime	plex	plex-1.43.4	linux-arm64	-	ghcr.io/linuxserver/plex:1.43.4	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	icu69	linked	libicui18nplex.so.69	591919a8032e14b58f38083b5f17cb0b002c67a42b3b5c3432b5684d4ba67352
 icu-runtime	plex	plex-1.43.4	linux-arm64	-	ghcr.io/linuxserver/plex:1.43.4	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	icu69	linked	libicudataplex.so.69	a1781305d132b148f66c09762f0e6c4ae36d7b770916810d8d05b21907c84b14
+icu-runtime	plex	plex-1.43.6	linux-x86_64-v2	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	icu69	linked	libicuucplex.so.69	334fc45bdad2dd26e6412f421918c63c1f24233a73042fc1b24099d1f2249eb0
+icu-runtime	plex	plex-1.43.6	linux-x86_64-v2	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	icu69	linked	libicui18nplex.so.69	cbf8391f814220201145f5cffcc1ed4fdb760f63133dc4e153e51221035a6175
+icu-runtime	plex	plex-1.43.6	linux-x86_64-v2	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	icu69	linked	libicudataplex.so.69	bfdc147ddb6dbe21dc86ef2477383c47dcd64d77d68d5249618054c191ee95cf
+icu-runtime	plex	plex-1.43.6	linux-x86_64-v3	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	icu69	linked	libicuucplex.so.69	334fc45bdad2dd26e6412f421918c63c1f24233a73042fc1b24099d1f2249eb0
+icu-runtime	plex	plex-1.43.6	linux-x86_64-v3	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	icu69	linked	libicui18nplex.so.69	cbf8391f814220201145f5cffcc1ed4fdb760f63133dc4e153e51221035a6175
+icu-runtime	plex	plex-1.43.6	linux-x86_64-v3	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	icu69	linked	libicudataplex.so.69	bfdc147ddb6dbe21dc86ef2477383c47dcd64d77d68d5249618054c191ee95cf
+icu-runtime	plex	plex-1.43.6	linux-arm64	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicuucplex.so.69	icu69	linked	libicuucplex.so.69	7ce042c44eba2f68239d53f5a88db6a3eeb8e85de0e3deb181e89df8d8637b28
+icu-runtime	plex	plex-1.43.6	linux-arm64	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicui18nplex.so.69	icu69	linked	libicui18nplex.so.69	4ee361ced8f4150841953355a01435f950789fdeeff7c3d33549f198f33bec91
+icu-runtime	plex	plex-1.43.6	linux-arm64	-	ghcr.io/linuxserver/plex:1.43.6	-	/usr/lib/plexmediaserver/lib/libicudataplex.so.69	icu69	linked	libicudataplex.so.69	b0b3fdbf341d06b261e9571911429750175dd147155738d82939b4f5a9979e8a
 detect	emby	emby-4.9.3	linux-x86_64-v2	emby_deps	-	-	/app/emby/system/EmbyServer.deps.json	-	-	-	cc949cbab39e077d75bfc4e706bbb0fa558fd615fbe582681fc6f3f003ff615c
 detect	emby	emby-4.9.3	linux-x86_64-v2	emby_dll	-	-	/app/emby/system/EmbyServer.dll	-	-	-	1967042a854a6d93a77c799c4c0522205465c99863918aadd7e92db78adc0f97
 pre	emby	emby-4.9.3	linux-x86_64-v2	target_sqlite	ghcr.io/linuxserver/emby:version-4.9.3.0	-	/app/emby/lib/libsqlite3.so.3.49.2	-	-	-	a0186f44af224460131cf3538de64b7d624b713b1dfcaf03fce34792094a9cf7
@@ -116,3 +149,12 @@ pre	emby	emby-4.9.5	linux-x86_64-v3	target_sqlite	ghcr.io/linuxserver/emby:versi
 detect	emby	emby-4.9.5	linux-arm64	emby_deps	-	-	/app/emby/system/EmbyServer.deps.json	-	-	-	feb1796cd6f5304368badc12e3ccc3decb2284ea961830aaa3362d0031c9c8eb
 detect	emby	emby-4.9.5	linux-arm64	emby_dll	-	-	/app/emby/system/EmbyServer.dll	-	-	-	512666bf051082f3340374c00149307726c3027134138cb5f4caeffa3155bd75
 pre	emby	emby-4.9.5	linux-arm64	target_sqlite	ghcr.io/linuxserver/emby:version-4.9.5.0	-	/app/emby/lib/libsqlite3.so.3.49.2	-	-	-	51c3d786914cc35eb6f3788befad1df0fb4f612a6f1a4b0bedaecc49820db20b
+detect	emby	emby-4.10.3	linux-x86_64-v2	emby_deps	-	-	/app/emby/system/EmbyServer.deps.json	-	-	-	b75409592d507f050b7ad5e21e83d9622b4b48a1a980ffe4c672bdb83fdae061
+detect	emby	emby-4.10.3	linux-x86_64-v2	emby_dll	-	-	/app/emby/system/EmbyServer.dll	-	-	-	eb8046d3675c31cde2d741ba8f168dd593dff6efd700a6f0d228bea6a31a0bb5
+pre	emby	emby-4.10.3	linux-x86_64-v2	target_sqlite	ghcr.io/linuxserver/emby:version-4.10.3.0	-	/app/emby/lib/libsqlite3.so.3.53.4	-	-	-	03cd77ba4c4b3b2c9106c03ea747ffb082f9535cfd28020cf82079c7310e539b
+detect	emby	emby-4.10.3	linux-x86_64-v3	emby_deps	-	-	/app/emby/system/EmbyServer.deps.json	-	-	-	b75409592d507f050b7ad5e21e83d9622b4b48a1a980ffe4c672bdb83fdae061
+detect	emby	emby-4.10.3	linux-x86_64-v3	emby_dll	-	-	/app/emby/system/EmbyServer.dll	-	-	-	eb8046d3675c31cde2d741ba8f168dd593dff6efd700a6f0d228bea6a31a0bb5
+pre	emby	emby-4.10.3	linux-x86_64-v3	target_sqlite	ghcr.io/linuxserver/emby:version-4.10.3.0	-	/app/emby/lib/libsqlite3.so.3.53.4	-	-	-	03cd77ba4c4b3b2c9106c03ea747ffb082f9535cfd28020cf82079c7310e539b
+detect	emby	emby-4.10.3	linux-arm64	emby_deps	-	-	/app/emby/system/EmbyServer.deps.json	-	-	-	7dde6f9c9ee539f6b9349ba844d72ec6c22cc2a95b8765f7f27d3fc026326350
+detect	emby	emby-4.10.3	linux-arm64	emby_dll	-	-	/app/emby/system/EmbyServer.dll	-	-	-	147bb771b5d379f9e6c117b414b4fcba21736a94a2f3c0fb0b75390f8ee88a5b
+pre	emby	emby-4.10.3	linux-arm64	target_sqlite	ghcr.io/linuxserver/emby:version-4.10.3.0	-	/app/emby/lib/libsqlite3.so.3.53.4	-	-	-	89b0f30e617c08cf51d34afe2f39d31abc4f93f2c0cf46d314c055a3d507af48

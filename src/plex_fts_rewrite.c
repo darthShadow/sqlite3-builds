@@ -22,6 +22,10 @@
 #define PLEX_TAG_MEMBERSHIP_CLOSE ")"
 #define PLEX_ONDECK_COLUMN_COUNT 7
 
+/* The replacement for the app's bare ANALYZE: it keeps the stored statistics
+ * rows and reloads the planner's statistics without scanning any table. */
+static const char PLEX_APP_ANALYZE_SQL[] = "ANALYZE main.sqlite_stat4";
+
 /* The measurement runbook extracts these canonical reusable-token forms. */
 static const char PLEX_GUID_LIKE_SQL[] =
     "SELECT mt.`id` FROM metadata_items mt WHERE (mt.`guid` LIKE :1) LIMIT :2";
@@ -148,6 +152,7 @@ __attribute__((visibility("hidden"))) SQLITE_API int sqlite3_prepare_v3_real(
     const char **pzTail
 );
 extern int auto_extension_path_is_target(const char *raw_fn);
+__attribute__((visibility("hidden"))) extern int runtime_optimize_in_progress(void);
 
 static void plex_log_rewrite_applied(
     sqlite3 *db,
@@ -166,6 +171,8 @@ static pthread_once_t g_plex_tag_rewrite_once = PTHREAD_ONCE_INIT;
 static atomic_int g_plex_tag_rewrite_enabled;
 static pthread_once_t g_plex_ondeck_rewrite_once = PTHREAD_ONCE_INIT;
 static atomic_int g_plex_ondeck_rewrite_enabled;
+static pthread_once_t g_plex_app_analyze_rewrite_once = PTHREAD_ONCE_INIT;
+static atomic_int g_plex_app_analyze_rewrite_enabled;
 
 static void plex_fts_rewrite_init_once(void) {
     const char *value = getenv("SQLITE3_DISABLE_PLEX_FTS_REWRITE");
@@ -223,6 +230,22 @@ static void plex_ondeck_rewrite_init_once(void) {
 static int plex_ondeck_rewrite_enabled(void) {
     pthread_once(&g_plex_ondeck_rewrite_once, plex_ondeck_rewrite_init_once);
     return atomic_load_explicit(&g_plex_ondeck_rewrite_enabled, memory_order_acquire);
+}
+
+static void plex_app_analyze_rewrite_init_once(void) {
+    const char *value = getenv("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE");
+    atomic_store_explicit(
+        &g_plex_app_analyze_rewrite_enabled,
+        (value && strcmp(value, "0") == 0) ? 1 : 0,
+        memory_order_release
+    );
+}
+
+static int plex_app_analyze_rewrite_enabled(void) {
+    pthread_once(&g_plex_app_analyze_rewrite_once, plex_app_analyze_rewrite_init_once);
+    return atomic_load_explicit(
+        &g_plex_app_analyze_rewrite_enabled, memory_order_acquire
+    );
 }
 
 static int call_real_prepare(
@@ -658,6 +681,73 @@ static int plex_trailing_space_only(const char *sql, size_t len, size_t pos) {
         if (!fts_lex_is_space((unsigned char)sql[i])) return 0;
     }
     return 1;
+}
+
+typedef enum {
+    PLEX_ANALYZE_NONE = 0,
+    PLEX_ANALYZE_BARE,
+    PLEX_ANALYZE_MAIN
+} plex_analyze_form;
+
+static int plex_analyze_is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r';
+}
+
+static size_t plex_analyze_skip_ws(const char *sql, size_t len, size_t pos) {
+    while (pos < len && plex_analyze_is_ws(sql[pos])) pos++;
+    return pos;
+}
+
+/* Match an ASCII-lowercase letter word case-insensitively at pos. The word
+ * must end at the input end, a space byte, or ';'. */
+static int plex_analyze_word_at(
+    const char *sql,
+    size_t len,
+    size_t pos,
+    const char *word,
+    size_t *after
+) {
+    size_t n = strlen(word);
+    size_t i;
+
+    if (pos > len || len - pos < n) return 0;
+    for (i = 0; i < n; i++) {
+        if (((unsigned char)sql[pos + i] | 0x20) != (unsigned char)word[i]) return 0;
+    }
+    pos += n;
+    if (pos < len && !plex_analyze_is_ws(sql[pos]) && sql[pos] != ';') return 0;
+    *after = pos;
+    return 1;
+}
+
+/* Closed grammar over the bytes before scan_len:
+ *   WS* "ANALYZE" ( WS+ "main" )? WS* ( ";" WS* )? END
+ * One statement only. stmt_end is the offset just after ';' when present,
+ * else scan_len, which is where native prepare leaves its tail. */
+static plex_analyze_form plex_match_app_analyze(
+    const char *sql,
+    size_t scan_len,
+    size_t *stmt_end
+) {
+    plex_analyze_form form = PLEX_ANALYZE_BARE;
+    size_t pos = plex_analyze_skip_ws(sql, scan_len, 0);
+    size_t next;
+
+    if (!plex_analyze_word_at(sql, scan_len, pos, "analyze", &pos)) {
+        return PLEX_ANALYZE_NONE;
+    }
+    next = plex_analyze_skip_ws(sql, scan_len, pos);
+    if (next > pos && plex_analyze_word_at(sql, scan_len, next, "main", &pos)) {
+        form = PLEX_ANALYZE_MAIN;
+    }
+    pos = plex_analyze_skip_ws(sql, scan_len, pos);
+    if (pos < scan_len && sql[pos] == ';') {
+        *stmt_end = pos + 1;
+        pos = plex_analyze_skip_ws(sql, scan_len, pos + 1);
+    } else {
+        *stmt_end = scan_len;
+    }
+    return pos == scan_len ? form : PLEX_ANALYZE_NONE;
 }
 
 static int match_target_prefix_query(
@@ -1736,12 +1826,14 @@ __attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(
     int guid_like_on;
     int tag_on;
     int ondeck_on;
+    int analyze_on;
 
     fts_on = plex_rewrite_enabled();
     guid_like_on = plex_guid_like_rewrite_enabled();
     tag_on = plex_tag_rewrite_enabled();
     ondeck_on = plex_ondeck_rewrite_enabled();
-    if ((!fts_on && !guid_like_on && !tag_on && !ondeck_on) ||
+    analyze_on = plex_app_analyze_rewrite_enabled();
+    if ((!fts_on && !guid_like_on && !tag_on && !ondeck_on && !analyze_on) ||
         !db || !zSql || !ppStmt || nByte == 0) {
         return call_real_prepare(kind, db, zSql, nByte, prepFlags, ppStmt, pzTail);
     }
@@ -1753,6 +1845,32 @@ __attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(
     }
     if (!plex_prepare_input_lengths(zSql, nByte, &bounded_len, &scan_len)) {
         return call_real_prepare(kind, db, zSql, nByte, prepFlags, ppStmt, pzTail);
+    }
+
+    if (analyze_on) {
+        size_t stmt_end = 0;
+        plex_analyze_form form = plex_match_app_analyze(zSql, scan_len, &stmt_end);
+
+        if (form != PLEX_ANALYZE_NONE &&
+            bounded_len <= (size_t)sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, -1) &&
+            !runtime_optimize_in_progress() &&
+            (form == PLEX_ANALYZE_MAIN || sqlite3_db_name(db, 2) == NULL)) {
+            rewritten = (char *)malloc(sizeof(PLEX_APP_ANALYZE_SQL));
+            if (!rewritten) {
+                obs_log_rewrite_skipped(db, "build_failed", OBS_MODE_PLEX_APP_ANALYZE);
+                return call_real_prepare(kind, db, zSql, nByte, prepFlags, ppStmt, pzTail);
+            }
+            memcpy(rewritten, PLEX_APP_ANALYZE_SQL, sizeof(PLEX_APP_ANALYZE_SQL));
+            return plex_prepare_rewritten_sql(
+                kind, db, zSql, nByte, prepFlags, ppStmt, pzTail,
+                rewritten,
+                stmt_end,
+                sizeof(PLEX_APP_ANALYZE_SQL) - 1,
+                sizeof(PLEX_APP_ANALYZE_SQL) - 1,
+                0, 1, 0, 1,
+                OBS_MODE_PLEX_APP_ANALYZE
+            );
+        }
     }
 
     if (guid_like_on) {

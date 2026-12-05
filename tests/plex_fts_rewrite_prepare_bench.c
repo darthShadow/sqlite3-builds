@@ -21,6 +21,8 @@
 
 static const char *MATCH_SQL =
     "select distinct(tags.id) from metadata_items join taggings on taggings.metadata_item_id=metadata_items.id join tags on tags.id=taggings.tag_id  join fts4_tag_titles_icu on fts4_tag_titles_icu.rowid=tags.id where fts4_tag_titles_icu.tag match 'Django*' and tag_type=6  and metadata_items.library_section_id in (1) and metadata_items.metadata_type=1   group by tags.id order by count(*) desc limit 100";
+/* Starts with A and misses the app-ANALYZE grammar: a targeted ANALYZE. */
+static const char *ANALYZE_MISS_SQL = "ANALYZE index_metadata_items_on_guid";
 static const char *CAPTURE_MISS_SQL =
     "select grandparents.id,metadata_item_views.originally_available_at,metadata_item_views.parent_index,metadata_item_views.`index`,max(viewed_at),grandparents.library_section_id,grandparentsSettings.extra_data from metadata_item_views indexed by index_metadata_item_views_on_guid join metadata_items as grandparents indexed by index_metadata_items_on_guid on grandparents.guid=grandparent_guid join metadata_item_settings indexed by index_metadata_item_settings_on_account_id on metadata_item_settings.guid=metadata_item_views.guid and metadata_item_views.account_id=metadata_item_settings.account_id join metadata_item_settings as grandparentsSettings indexed by index_metadata_item_settings_on_guid on grandparentsSettings.guid=metadata_item_views.grandparent_guid and metadata_item_views.account_id=grandparentsSettings.account_id where metadata_item_views.library_section_id=? and true and metadata_item_settings.view_count>0  and metadata_item_views.account_id=? and grandparents.guid='plex://show/648dd4c8004a8e8652751de2'  group by grandparents.id order by viewed_at desc";
 
@@ -28,6 +30,7 @@ typedef enum bench_work {
     WORK_PREPARE_SELECT,
     WORK_PREPARE_MATCH,
     WORK_PREPARE_CAPTURE_MISS,
+    WORK_PREPARE_ANALYZE_MISS,
     WORK_EXEC_PRAGMA
 } bench_work;
 
@@ -74,7 +77,8 @@ static int cmp_u64(const void *a, const void *b) {
 static void configure_env(
     const char *rewrite_value,
     int observability_enabled,
-    const char *shadow
+    const char *shadow,
+    const char *app_analyze_value
 ) {
     if (setenv("SQLITE3_DISABLE_AUTOPRAGMA", "1", 1) != 0) failf("setenv AUTOPRAGMA failed");
     if (setenv("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1", 1) != 0) failf("setenv RUNTIME failed");
@@ -100,6 +104,13 @@ static void configure_env(
         if (setenv("SQLITE3_DISABLE_SHADOW_MODE", shadow, 1) != 0) failf("setenv SHADOW failed");
     } else if (unsetenv("SQLITE3_DISABLE_SHADOW_MODE") != 0) {
         failf("unsetenv SHADOW failed");
+    }
+    if (app_analyze_value) {
+        if (setenv("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", app_analyze_value, 1) != 0) {
+            failf("setenv APP_ANALYZE failed");
+        }
+    } else if (unsetenv("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE") != 0) {
+        failf("unsetenv APP_ANALYZE failed");
     }
 }
 
@@ -182,6 +193,7 @@ static void *bench_worker(void *arg) {
             const char *sql = "SELECT 1";
             if (bt->work == WORK_PREPARE_MATCH) sql = MATCH_SQL;
             else if (bt->work == WORK_PREPARE_CAPTURE_MISS) sql = CAPTURE_MISS_SQL;
+            else if (bt->work == WORK_PREPARE_ANALYZE_MISS) sql = ANALYZE_MISS_SQL;
             int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
             if (rc != SQLITE_OK) failf("prepare rc=%d err=%s", rc, sqlite3_errmsg(db));
             rc = sqlite3_finalize(stmt);
@@ -258,6 +270,7 @@ static int child_case(
     const char *rewrite_value,
     int observability_enabled,
     const char *shadow,
+    const char *app_analyze_value,
     const char *basename,
     bench_work work,
     int seed,
@@ -269,7 +282,7 @@ static int child_case(
     bench_stats baseline;
     bench_stats target;
 
-    configure_env(rewrite_value, observability_enabled, shadow);
+    configure_env(rewrite_value, observability_enabled, shadow, app_analyze_value);
     make_temp_dir();
     temp_path(path, sizeof(path), basename);
     unlink(path);
@@ -293,6 +306,7 @@ static void run_child(
     const char *rewrite_value,
     int observability_enabled,
     const char *shadow,
+    const char *app_analyze_value,
     const char *basename,
     bench_work work,
     int seed,
@@ -304,7 +318,7 @@ static void run_child(
     if (pid == 0) {
         _exit(child_case(
             label, rewrite_value, observability_enabled, shadow,
-            basename, work, seed, assertion
+            app_analyze_value, basename, work, seed, assertion
         ));
     }
     if (waitpid(pid, &status, 0) < 0) failf("waitpid(%s) failed: %s", label, strerror(errno));
@@ -312,18 +326,23 @@ static void run_child(
 }
 
 int main(void) {
-    run_child("default-nontarget-select", NULL, 0, NULL, "library.db", WORK_PREPARE_SELECT, 0,
+    run_child("default-nontarget-select", NULL, 0, NULL, NULL, "library.db", WORK_PREPARE_SELECT, 0,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-nontarget-select", "0", 0, NULL, "library.db", WORK_PREPARE_SELECT, 0,
+    run_child("enabled-nontarget-select", "0", 0, NULL, NULL, "library.db", WORK_PREPARE_SELECT, 0,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-plex-miss", "0", 0, NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_SELECT, 1,
+    run_child("enabled-plex-miss", "0", 0, NULL, NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_SELECT, 1,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-plex-observable-repeated-miss", "1", 1, NULL,
+    run_child("enabled-plex-observable-repeated-miss", "1", 1, NULL, NULL,
               "com.plexapp.plugins.library.db", WORK_PREPARE_CAPTURE_MISS, 1,
               ASSERT_ADVISORY_LOW_PREPARE_COST);
-    run_child("enabled-plex-match", "0", 0, NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
-    run_child("enabled-plex-exec-miss", "0", 0, NULL, "com.plexapp.plugins.library.db", WORK_EXEC_PRAGMA, 1, ASSERT_NONE);
-    run_child("shadow-enabled-match", "0", 0, "0", "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
+    run_child("enabled-plex-match", "0", 0, NULL, NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
+    run_child("enabled-plex-exec-miss", "0", 0, NULL, NULL, "com.plexapp.plugins.library.db", WORK_EXEC_PRAGMA, 1, ASSERT_NONE);
+    run_child("shadow-enabled-match", "0", 0, "0", NULL, "com.plexapp.plugins.library.db", WORK_PREPARE_MATCH, 1, ASSERT_NONE);
+    /* Gate on, the two prepare paths a gate-on Plex library connection adds. */
+    run_child("app-analyze-on-plex-miss", "0", 0, NULL, "0", "com.plexapp.plugins.library.db", WORK_PREPARE_SELECT, 1,
+              ASSERT_ADVISORY_LOW_PREPARE_COST);
+    run_child("app-analyze-on-a-miss", "0", 0, NULL, "0", "com.plexapp.plugins.library.db", WORK_PREPARE_ANALYZE_MISS, 1,
+              ASSERT_ADVISORY_LOW_PREPARE_COST);
     printf("plex fts rewrite prepare bench completed\n");
     return 0;
 }

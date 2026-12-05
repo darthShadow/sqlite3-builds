@@ -1100,6 +1100,7 @@ require_line src/rewrite_modes.h '    X(PLEX_FTS, "plex", "fts+tag_type", "plex_
 require_line src/rewrite_modes.h '    X(PLEX_GUID_LIKE, "plex", "guid+like-null", "plex_fts_rewrite", 0) \'
 require_line src/rewrite_modes.h '    X(PLEX_TAGGINGS, "plex", "taggings+membership", "plex_fts_rewrite", 1) \'
 require_line src/rewrite_modes.h '    X(PLEX_ONDECK, "plex", "ondeck", "plex_fts_rewrite", 1) \'
+require_line src/rewrite_modes.h '    X(PLEX_APP_ANALYZE, "plex", "analyze+stats_reload", "plex_fts_rewrite", 0) \'
 require_line src/rewrite_modes.h '    X(EMBY_FTS, "emby", "fts+membership", "emby_fts_rewrite", 0) \'
 require_line src/rewrite_modes.h '    X(EMBY_BROWSE, "emby", "fanout+browse", "emby_fts_rewrite", 0) \'
 require_line src/rewrite_modes.h '    X(EMBY_FAVORITES, "emby", "fanout+favorites", "emby_fts_rewrite", 0) \'
@@ -1128,7 +1129,7 @@ awk '
     if ($0 ~ /, 1\)( \\)?$/) eligible[suffix]++
   }
   END {
-    if (rows != 15) exit 1
+    if (rows != 16) exit 1
     for (suffix in suffix_seen) {
       if (suffix_seen[suffix] != 1) exit 1
       suffix_count++
@@ -1138,7 +1139,7 @@ awk '
       wire_count++
     }
     for (suffix in eligible) eligible_count++
-    if (suffix_count != 15 || wire_count != 15 || eligible_count != 5) exit 1
+    if (suffix_count != 16 || wire_count != 16 || eligible_count != 5) exit 1
     if (!eligible["PLEX_TAGGINGS"] || !eligible["PLEX_ONDECK"] ||
         !eligible["EMBY_EPISODES_LATEST"] ||
         !eligible["EMBY_MOVIES_LATEST"] ||
@@ -1185,7 +1186,8 @@ for manifest in \
   'OBS_MODE_PLEX_GUID_LIKE 2' \
   'OBS_MODE_PLEX_FTS 2' \
   'OBS_MODE_PLEX_TAGGINGS 2' \
-  'OBS_MODE_PLEX_ONDECK 2'
+  'OBS_MODE_PLEX_ONDECK 2' \
+  'OBS_MODE_PLEX_APP_ANALYZE 2'
 do
   set -- $manifest
   require_range_token_count src/plex_fts_rewrite.c \
@@ -1280,10 +1282,10 @@ require_range_token_count src/emby_fts_rewrite.c \
   __EOF__ OBS_MODE_EMBY_FTS 6 'Emby FTS producer and shadow logger manifest'
 plex_mode_token_count="$(c_active_source src/plex_fts_rewrite.c | grep -Eo 'OBS_MODE_PLEX_[A-Z_]+' | wc -l | tr -d ' ')"
 emby_mode_token_count="$(c_active_source src/emby_fts_rewrite.c | grep -Eo 'OBS_MODE_EMBY_[A-Z_]+' | wc -l | tr -d ' ')"
-assert_eq 'Plex producer token total' 13 "$plex_mode_token_count"
+assert_eq 'Plex producer token total' 15 "$plex_mode_token_count"
 assert_eq 'Emby producer token total' 64 "$emby_mode_token_count"
 
-raw_mode_wire_ere='"(fts[+]tag_type|guid[+]like-null|taggings[+]membership|ondeck|fts[+]membership|fanout[+]browse|fanout[+]favorites|fanout[+]links_search|fanout[+]people|fanout[+]resume|fanout[+]resume_simple|fanout[+]similar|dashboard[+]episodes_latest|dashboard[+]movies_latest|dashboard[+]mixed_latest)"'
+raw_mode_wire_ere='"(fts[+]tag_type|guid[+]like-null|taggings[+]membership|ondeck|analyze[+]stats_reload|fts[+]membership|fanout[+]browse|fanout[+]favorites|fanout[+]links_search|fanout[+]people|fanout[+]resume|fanout[+]resume_simple|fanout[+]similar|dashboard[+]episodes_latest|dashboard[+]movies_latest|dashboard[+]mixed_latest)"'
 for file in \
   src/auto_extension.c \
   src/emby_fts_rewrite.c \
@@ -1365,6 +1367,11 @@ require_nearby_line \
   'Plex GUID LIKE rewrite literal-0 opt-in'
 require_nearby_line \
   src/plex_fts_rewrite.c \
+  '    const char *value = getenv("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE");' \
+  '        (value && strcmp(value, "0") == 0) ? 1 : 0,' \
+  'Plex app ANALYZE rewrite literal-0 opt-in'
+require_nearby_line \
+  src/plex_fts_rewrite.c \
   '    const char *value = getenv("SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE");' \
   '        (value && strcmp(value, "1") == 0) ? 0 : 1,' \
   'Plex taggings rewrite literal-1 opt-out'
@@ -1374,10 +1381,13 @@ require_nearby_line \
   '        (value && strcmp(value, "1") == 0) ? 0 : 1,' \
   'Emby fan-out rewrite literal-1 opt-out'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE` | kill-switch | Control the Plex GUID LIKE NULL-pattern guard rewrite. | GUID LIKE rewrite disabled. | opt-in | Literal `0` enables the rewrite. | Unset, literal `1`, and any other value disable the rewrite. | Plex-ICU only. | Cached once per process. Independent of FTS and `SQLITE3_DISABLE_AUTOPRAGMA`; build or verification failure prepares original SQL. |'
+require_line docs/env-vars.md '| `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE` | kill-switch | Control the Plex app ANALYZE stats-reload rewrite. | App ANALYZE rewrite disabled. | opt-in | Literal `0` enables the rewrite of a bare `ANALYZE` or `ANALYZE main` on the Plex library DB to `ANALYZE main.sqlite_stat4`. | Unset, literal `1`, and any other value disable the rewrite. | Plex-ICU only. | Cached once per process. Independent of FTS and `SQLITE3_DISABLE_AUTOPRAGMA`. Fails open at prepare: a missing `sqlite_stat4` table or rewrite failure prepares the original SQL. Runtime optimize statements are never rewritten. Bare `ANALYZE` stays native when a database is attached at prepare. Enable only after the shadow census in `docs/architecture/rewrite-engine.md`. |'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE` | kill-switch | Control the Plex taggings-membership rewrite. | Taggings rewrite enabled in the Plex-ICU build. | opt-out | Literal `1` disables the rewrite. | Unset, literal `0`, and any other value enable the rewrite. | Plex-ICU only. | Cached once per process. Independent of FTS and `SQLITE3_DISABLE_AUTOPRAGMA`; missing taggings index or rewrite failure prepares original SQL. |'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_EMBY_FANOUT_REWRITE` | kill-switch | Control Emby fan-out rewrites: Browse-by-name, Favorites-first, the complex-resume ancestor-EXISTS splice and complex-resume watched/progress conjunct, resume-simple, Similar-items, People, Studios, Type-29, and links-search. | Fan-out rewrites enabled. | opt-out | Literal `1` disables the fan-out rewrites. | Unset, literal `0`, and any other value enable the fan-out rewrites. | Both variants; runtime-gated by target DB basename. | Cached once per process. Independent of FTS, dashboard, and `SQLITE3_DISABLE_AUTOPRAGMA`. |'
 require_line CLAUDE.md '  `SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE` (GUID LIKE NULL guard) enables on'
 require_line CLAUDE.md '  literal `0`; unset, literal `1`, and every other value disable. It fails open'
+require_line CLAUDE.md '  `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE` (bare `ANALYZE` or `ANALYZE main`'
+require_line CLAUDE.md '  `0`; unset, literal `1`, and every other value disable. It fails open at'
 require_line CLAUDE.md '  Keep Plex taggings rewrite opt-out (default-on in the Plex/ICU build): literal'
 require_line CLAUDE.md '  `SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE=1` disables; unset, literal `0`, and'
 require_line CLAUDE.md '  value enable. Keep Emby fan-out rewrite'
@@ -1755,7 +1765,7 @@ check_shadow_mode_contract() {
         ;;
     esac
   done < <(sed -nE 's/^[[:space:]]*X\(([^,]+),[[:space:]]*"([^"]+)",[[:space:]]*"([^"]+)",[[:space:]]*"([^"]+)",[[:space:]]*([01])\).*/\1|\2|\3|\4|\5/p' src/rewrite_modes.h)
-  assert_eq 'rewrite shadow catalogue row count' 15 "$catalogue_rows"
+  assert_eq 'rewrite shadow catalogue row count' 16 "$catalogue_rows"
   grep -Fq -- 'run_child("shadow-enabled-match",' \
     tests/plex_fts_rewrite_prepare_bench.c ||
     fail 'Plex shadow-enabled prepare benchmark missing'
@@ -1788,6 +1798,7 @@ check_shadow_mode_contract() {
   fi
   assert_eq 'plex-1.43.2 exclusion row count' 4 "$(grep -Ec '^\| `plex-1[.]43[.]2` ' <<<"$exclusion_table")"
   assert_eq 'plex-1.43.4 exclusion row count' 4 "$(grep -Ec '^\| `plex-1[.]43[.]4` ' <<<"$exclusion_table")"
+  assert_eq 'plex-1.43.6 exclusion row count' 4 "$(grep -Ec '^\| `plex-1[.]43[.]6` ' <<<"$exclusion_table")"
   reject_pattern docs/architecture/lsio-mods.md '/opt/sqlite3-lsio-mod/pins' 'staged source-pin path in runtime architecture'
   require_line README.md 'For cold-start runtime support changes, see `docs/extending.md`. For the'
   require_line README.md 'schema v4 `baked-pins.txt` contract and validator rules, see'

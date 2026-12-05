@@ -41,7 +41,7 @@ Project-specific guidance:
   `tests/check_pin_alignment.sh`; keep `docker-library/Dockerfile`,
   `.github/workflows/sqlite-build.yml`, and `build/build_static_sqlite.sh`
   consuming `BASE_IMAGE` dynamically with no static generic base digest pin;
-  keep `BASEIMAGE_ALPINE` = `ghcr.io/linuxserver/baseimage-alpine:3.23` and
+  keep `BASEIMAGE_ALPINE` = `ghcr.io/linuxserver/baseimage-alpine:3.24` and
   `GENERIC_GLIBC_MAX=2.27` aligned across `pins/versions.env`,
   `docker-cli/Dockerfile`, `docker-library/Dockerfile`, and
   `tests/check_pin_alignment.sh`; keep the `docker-library/Dockerfile` ICU and
@@ -90,6 +90,14 @@ Project-specific guidance:
   `SQLITE3_DISABLE_PLEX_FTS_REWRITE`. The Plex On-Deck `viewed_at > <literal>`
   arm runs whenever `SQLITE3_DISABLE_PLEX_ONDECK_REWRITE=0` enables the base
   On-Deck rewrite.
+  Keep Plex app-ANALYZE rewrite opt-in:
+  `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE` (bare `ANALYZE` or `ANALYZE main`
+  on the Plex library DB to `ANALYZE main.sqlite_stat4`) enables on literal
+  `0`; unset, literal `1`, and every other value disable. It fails open at
+  prepare, is independent of `SQLITE3_DISABLE_AUTOPRAGMA` and
+  `SQLITE3_DISABLE_PLEX_FTS_REWRITE`, never rewrites runtime optimize's own
+  statements, and leaves bare `ANALYZE` native on a connection with an
+  attached database at prepare.
   Keep rewrite-applied SQL text enabled by default: literal
   `SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1` omits source and rewritten SQL text;
   unset, literal `0`, and every other value retain the text fields on every

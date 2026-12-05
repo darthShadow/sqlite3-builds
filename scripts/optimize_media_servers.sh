@@ -91,7 +91,7 @@ quote_sql_ident() {
 
 plex_patched_engine_preflight() {
     local binary="${1}"
-    local expected_source_id="2026-07-24 19:02:57 bf7c7f30031888f4e796e429ab3978879485813aaca6f641c7b33e4e09459bcc"
+    local expected_source_id="2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76"
     local source_id
 
     if ! source_id=$("${binary}" ":memory:" "SELECT sqlite_source_id();" 2>&1); then
@@ -1552,7 +1552,7 @@ optimize_plex_db() {
     fi
 
     # NOTE: The 0x10000 bit of PRAGMA optimize=0x10002 is honored on the patched
-    # Plex SQLite 3.53.4 and was inert on the bundled 3.39.4; it size-checks every
+    # pinned Plex SQLite and was inert on the bundled 3.39.4; it size-checks every
     # table rather than only recently used ones. The mask omits 0x00010 on purpose:
     # the preceding analysis_limit=0 makes the ANALYZE deliberately unbounded.
     optimize_sql="PRAGMA cache_size=-1048576; PRAGMA temp_store=2; PRAGMA threads=8; REINDEX; PRAGMA analysis_limit=0; ANALYZE; PRAGMA optimize=0x10002;"

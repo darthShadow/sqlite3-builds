@@ -183,6 +183,32 @@ cat >"$shadow_trace_missing" <<'EOF_SHADOW_TRACE_MISSING'
 EOF_SHADOW_TRACE_MISSING
 run_expect_fail "shadow candidate requires original STMT" assert_shadow_candidate "$shadow_trace_missing" "shadow missing-STMT negative"
 
+emby_shadow_pass="$tmpdir/emby-shadow-pass.log"
+cat >"$emby_shadow_pass" <<'EOF_EMBY_SHADOW_PASS'
+level=info component=sqlite3-lsio-mod mod=emby event=shadow-active arch=linux-x86_64-v3 server_id=emby-4.10.3 support_status=shadow_eligible
+[sqlite3-builds-obs] 2026-09-11T00:00:00Z 1 1 observability event=rewrite_shadow_mode state=on
+[sqlite3-builds-obs] 2026-09-11T00:00:01Z 1 1 trace_stmt sql="select 1"
+EOF_EMBY_SHADOW_PASS
+assert_emby_shadow_run "$emby_shadow_pass" "emby shadow control"
+
+emby_shadow_two_records="$tmpdir/emby-shadow-two-records.log"
+cp "$emby_shadow_pass" "$emby_shadow_two_records"
+printf '%s\n' '[sqlite3-builds-obs] 2026-09-11T00:00:02Z 2 2 observability event=rewrite_shadow_mode state=on' >>"$emby_shadow_two_records"
+assert_emby_shadow_run "$emby_shadow_two_records" "emby shadow two-process control"
+
+emby_shadow_no_active="$tmpdir/emby-shadow-no-active.log"
+grep -Fv 'event=shadow-active' "$emby_shadow_pass" >"$emby_shadow_no_active"
+run_expect_fail "emby shadow requires shadow-active" assert_emby_shadow_run "$emby_shadow_no_active" "emby shadow missing-active negative"
+
+emby_shadow_no_mode="$tmpdir/emby-shadow-no-mode.log"
+grep -Fv 'rewrite_shadow_mode' "$emby_shadow_pass" >"$emby_shadow_no_mode"
+run_expect_fail "emby shadow requires shadow-mode record" assert_emby_shadow_run "$emby_shadow_no_mode" "emby shadow missing-mode negative"
+
+emby_shadow_applied="$tmpdir/emby-shadow-applied.log"
+cp "$emby_shadow_pass" "$emby_shadow_applied"
+printf '%s\n' '[sqlite3-builds-obs] 2026-09-11T00:00:03Z 1 1 emby_fts event=rewrite_applied target=emby mode=emby_fts' >>"$emby_shadow_applied"
+run_expect_fail "emby shadow rejects rewrite_applied" assert_emby_shadow_run "$emby_shadow_applied" "emby shadow applied negative"
+
 candidate_support="$tmpdir/candidate-support.tsv"
 cat >"$candidate_support" <<'EOF_CANDIDATE_SUPPORT'
 mod	server_id	image_ref	compat_group	status	review_ref	notes	bundled_sqlite_source_id

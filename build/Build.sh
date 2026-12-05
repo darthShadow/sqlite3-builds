@@ -135,6 +135,67 @@ if [ "${target}" = "library" ]; then
     exit 1
   fi
 
+  version_script=/app/build/libsqlite3-version-script.ld
+
+  # WHY: the version script is an allowlist, so an SQLITE_API symbol that a
+  # SQLite bump adds to sqlite3.h stays hidden unless the script lists it, and
+  # the link still succeeds. Fail here, before patching and compiling, when the
+  # pinned header declares one the script's global section does not export. One
+  # direction only: a stale export left after an upstream removal passes.
+  # POSIX awk with no bracket classes, interval expressions or /dev/stderr,
+  # because the gate also runs under busybox awk in the Plex image and under
+  # the generic base image's awk.
+  if [ ! -r sqlite3.h ] || [ ! -r "${version_script}" ]; then
+    printf "FATAL: export gate needs readable sqlite3.h and %s\n" "${version_script}" >&2
+    exit 1
+  fi
+  if ! awk '
+    function say(msg) { print msg | "cat 1>&2" }
+    function fail(msg) { say(msg); bad = 1 }
+    FILENAME == ARGV[1] {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      sub(/[ \t]+$/, "", line)
+      if (line == "" || line == "{" || line == "};" || line == "*;") next
+      if (line == "global:") { in_global = 1; next }
+      if (line == "local:" || line == "local: *;") { in_global = 0; next }
+      if (line ~ /^\/\*.*\*\/$/) next
+      if (line ~ /^[A-Za-z_][A-Za-z0-9_]*;$/) {
+        if (in_global) { sub(/;$/, "", line); exported[line] = 1 }
+        next
+      }
+      fail("FATAL: unrecognized line in " ARGV[1] " line " FNR)
+      next
+    }
+    /^SQLITE_API/ {
+      api++
+      if (index($0, "SQLITE_EXTERN") > 0) {
+        name = $0
+        if (!sub(/[ \t]*;[ \t]*$/, "", name)) name = ""
+        sub(/\[\]$/, "", name)
+        if (name == "" || !match(name, /[A-Za-z_][A-Za-z0-9_]*$/)) {
+          fail("FATAL: unparseable SQLITE_API declaration in sqlite3.h line " FNR)
+          next
+        }
+        name = substr(name, RSTART, RLENGTH)
+      } else if (match($0, /sqlite3[a-z0-9_]*[ \t]*\(/)) {
+        name = substr($0, RSTART, RLENGTH)
+        sub(/[ \t]*\($/, "", name)
+      } else {
+        fail("FATAL: unparseable SQLITE_API declaration in sqlite3.h line " FNR)
+        next
+      }
+      if (!(name in exported)) fail("FATAL: sqlite3.h SQLITE_API symbol not exported by " ARGV[1] ": " name)
+    }
+    END {
+      if (api == 0) fail("FATAL: no SQLITE_API declarations found in sqlite3.h")
+      if (bad) exit 1
+      say("export gate: all " api " SQLITE_API declarations in sqlite3.h are exported")
+    }
+  ' "${version_script}" sqlite3.h; then
+    exit 1
+  fi
+
   cp sqlite3.c sqlite3-pristine.c
   patch --fuzz=0 -p1 < /app/build/sqlite-amalgamation.patch
   for runtime_hook_wrapper in sqlite3_step sqlite3_reset sqlite3_finalize; do

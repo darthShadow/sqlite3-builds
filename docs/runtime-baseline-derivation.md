@@ -316,6 +316,7 @@ Use the same helper for Emby paths such as:
 - `/app/emby/system/EmbyServer.deps.json`
 - `/app/emby/system/EmbyServer.dll`
 - `/app/emby/lib/libsqlite3.so.3.49.2`
+- `/app/emby/lib/libsqlite3.so.3.53.4`
 
 ## Pristine Cross-Check
 
@@ -374,8 +375,9 @@ values from that row.
 
 For `supported` and `shadow_eligible` Plex rows, require ICU equality against
 the version-owned rows and verify the runtime fit before activation. The linked
-soname set must match exactly, the data library must export `icudt69l`, and the
-renamed API must export `u_getVersion_69_plex`. Pending and unsupported Plex
+soname set must match exactly, the data library must export
+`icudt_plex69_dat` (its ICU package name is `icudt69l`), and the renamed API
+must export `u_getVersion_69_plex`. Pending and unsupported Plex
 rows may retain `pre` evidence but own no active `icu-runtime` rows.
 
 ## Plex Patched Detector Derivation
@@ -737,8 +739,11 @@ The required production render-input set is:
 | `plex-1.43.4` | `linux-x86_64-v2` | `--plex-pms-pristine` |
 | `plex-1.43.4` | `linux-x86_64-v3` | `--plex-pms-pristine` |
 | `plex-1.43.4` | `linux-arm64` | `--plex-pms-pristine` |
+| `plex-1.43.6` | `linux-x86_64-v2` | `--plex-pms-pristine` |
+| `plex-1.43.6` | `linux-x86_64-v3` | `--plex-pms-pristine` |
+| `plex-1.43.6` | `linux-arm64` | `--plex-pms-pristine` |
 
-These nine pristine PMS inputs are supplied from the three pulled full Plex images
+These twelve pristine PMS inputs are supplied from the four pulled full Plex images
 by the amd64 and arm64 bake-smoke jobs. The renderer fails closed when any input
 is absent or does not match its curated pristine baseline. Test fixtures create
 real byte inputs and independently construct the expected final bytes; they do

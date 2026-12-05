@@ -208,7 +208,8 @@ conditional `PRAGMA main.optimize=0x10002`; FULL runs unconditional
 `ANALYZE main;` with no trailing optimize. Neither tier optimizes attached
 schemas or starts a background thread or separate connection. It uses the
 application's own connection, so Plex ICU/collation/tokenizer registrations are
-in scope when they exist.
+in scope when they exist. The opt-in Plex app ANALYZE rewrite never rewrites
+FULL's `ANALYZE main;`.
 Runtime optimize snapshots and restores the caller-visible
 `sqlite3_changes()` and `sqlite3_total_changes64()` counters across its
 internal statements after computing telemetry.
@@ -473,6 +474,152 @@ dashboard values than the vendor statement happens to choose. The rewrites
 deliberately add no NULL hardening because consumers must already tolerate any
 representative the vendor query can return. Measured ties are rare: one real
 library had 11 tied On-Deck groups, 6 with a divergent representative.
+
+## Plex App ANALYZE Stats-Reload Rewrite
+
+The Plex app ANALYZE rewrite is opt-in:
+`SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE=0` enables it; unset, literal `1`,
+and every other value disable it. The result is cached once per process. It is
+independent of `SQLITE3_DISABLE_PLEX_FTS_REWRITE` and
+`SQLITE3_DISABLE_AUTOPRAGMA`, exists only in the Plex/ICU build, and acts only
+on the Plex library database (`com.plexapp.plugins.library.db` under a target
+path).
+
+### Replacement
+
+Plex Media Server sends a bare `analyze` on its library connection. With the
+gate on and the input eligible, the prepare wrapper returns a statement
+compiled from `ANALYZE main.sqlite_stat4`: zero columns, zero binds,
+`SQLITE_DONE` on success, `SQLITE_BUSY` behind another writer. Stepping it
+keeps the stored statistics rows, reloads the planner's statistics, and expires
+the connection's prepared statements as native `ANALYZE` does, but it scans no
+user table. SQLite resolves `main.sqlite_stat4` as a table in `main`, so an
+attached schema of that name is never taken as a schema name. The statement
+deletes no rows (no stored `tbl` equals `sqlite_stat4`) and analyzes nothing,
+because SQLite skips statistics for system tables. The replacement needs a
+`sqlite_stat4` table in `main`. On a fresh database or one without STAT4 the
+candidate prepare fails (`rewrite_skipped reason=rewritten_prepare_failed`),
+the original SQL prepares, and the first native `ANALYZE` seeds the tables.
+
+The replacement trades a full statistics refresh for speed. A library that
+grows after its statistics were taken plans on the old statistics until
+runtime optimize FULL, a targeted `ANALYZE`, maintenance, or another native
+pass runs. A database that has STAT4 rows but lost its STAT1 rows keeps an
+empty STAT1 until maintenance. The rewrite writes in a short transaction that
+can return `SQLITE_BUSY`.
+
+The cost it removes: on a 6.6 GB Plex library, our STAT4 build's own bare
+`ANALYZE` took 15.980 s against vendor 8.278 s and 8.409 s, and with STAT4
+sampling off 8.290 s and 7.286 s (measured on a SQLite 3.53.3 build). The
+opt-in rewrite removes this cost for operators who enable it. Alternatives that
+lost: `PRAGMA optimize` re-analyzes any table that moved tenfold, so the stall
+returns at unpredictable times; turning STAT4 sampling off for the app's
+`ANALYZE` erases maintenance's stored STAT4 rows, because a bare `ANALYZE`
+clears every stat table first; `ANALYZE sqlite_stat1` (the fork's form) is
+unqualified, so an attached schema named `sqlite_stat1` gets a real analysis,
+and a STAT1-only database reloads without ever seeding STAT4.
+
+### Eligibility
+
+The matcher recognizes one closed grammar over the bytes before the scanned
+length, with ASCII case-insensitive keywords:
+
+```
+stmt := WS* "ANALYZE" ( WS+ "main" )? WS* ( ";" WS* )? END
+WS   := ' ' | '\t' | '\n' | '\f' | '\r'
+```
+
+The statement end is the offset just after `;` when present, else the scanned
+length; it becomes the source length passed to the shared commit helper, so the
+tail pointer equals the native tail. Anything else falls to native prepare:
+`ANALYZE; <more SQL>`, comments, quoted or bracketed `main`, any other target,
+`EXPLAIN`, `\v`, NUL or any other byte before the end.
+
+After a grammar match, in this order and each before any allocation:
+
+1. The input length (`strlen` for a negative `nByte`, else `nByte`) is at most
+   `sqlite3_limit(db, SQLITE_LIMIT_SQL_LENGTH, -1)`. Native rejects an
+   over-limit input with `SQLITE_TOOBIG` while the 25-byte replacement would
+   prepare, so over-limit input stays native.
+2. The prepare is not inside runtime optimize (`runtime_optimize_in_progress()`
+   is 0). Runtime optimize FULL execs `ANALYZE main;` on the application's own
+   connection; that statement is never rewritten.
+3. For the bare form, no database is attached (`sqlite3_db_name(db, 2)` is
+   NULL). A bare `ANALYZE` with an attached database stays native, because
+   native analyzes every attached schema. `ANALYZE main` is eligible either
+   way.
+
+### Prepare-Time Contract
+
+The attached-database rule and every other check run at prepare. SQLite's
+automatic reprepare recompiles the stored statement text, which is the
+replacement. Two orders change the outcome after a successful prepare:
+
+- Bare `analyze` prepared with `main` alone, then `ATTACH` plus a schema
+  change before the step: the statement still returns `SQLITE_DONE`, but the
+  attached database receives no statistics, where native would create them.
+- `DROP TABLE main.sqlite_stat4` between prepare and step: native returns
+  `SQLITE_DONE`; the replacement returns an error, "no such table:
+  main.sqlite_stat4".
+
+"Fails open" for this family means at prepare, as for the other families whose
+candidates name objects that can be dropped. PMS runs its statement as a SOCI
+once-statement, prepared and stepped together, so either order needs another
+thread on the same connection.
+
+### Shadow Mode and Census
+
+The shared commit point applies shadow mode: with
+`SQLITE3_DISABLE_SHADOW_MODE=0` the candidate is verified, a sampled
+`rewrite_shadowed` record with `mode=analyze+stats_reload` is logged, the
+candidate is finalized, and the original SQL prepares. The mode is not
+index-missing eligible.
+
+The rewrite ships off. Before anyone enables it, run this census on a copy of
+the library under the exact name `com.plexapp.plugins.library.db` in a target
+path, on a tuple whose artifact status is `shadow_eligible`:
+
+0. Find the trigger first. Read the vendor log lines before a `Database
+   analyze: starting analyze (all tables)` line for the task that issued it.
+1. Start PMS on the copy with `SQLITE3_DISABLE_SHADOW_MODE=0` and
+   `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE=0`, slow-query tracking on (the
+   default), and PMS's `EnableDatabaseTrace` preference off. PMS registers its
+   own `sqlite3_trace_v2` callback when that preference is set, which replaces
+   the library callback that drives both `slow_query` and STMT trace. Confirm
+   coverage by seeing any `slow_query` or STMT record from the library
+   connection. A `shadow_eligible` tuple installs the mod only with literal
+   `SQLITE3_DISABLE_SHADOW_MODE=0`; on a `supported` tuple the mod writes `1`
+   into the s6 container environment before services start, the replacement
+   would run for real, and no shadow record would appear. Before reading any
+   census output, confirm the mod installed (an `event=installed` or
+   `event=skip-already-current` line from the mod's swap phase in the mod log)
+   and that the s6 container environment value of
+   `SQLITE3_DISABLE_SHADOW_MODE` that PMS starts with is literal `0`; on any
+   other value, a missing install, or a different status, stop.
+2. Collect positive evidence only:
+   - The rewrite matches PMS's statement: at least one `rewrite_shadowed`
+     record with `mode=analyze+stats_reload` on the library database.
+   - Frequency and native cost: `slow_query` records on the library database
+     whose `sql=` matches `^\s*analyze` case-insensitively (shadow runs the
+     original natively; the threshold is 500 ms).
+   - A missing STAT4 table shows as `rewrite_skipped
+     reason=rewritten_prepare_failed` for the mode.
+   - Any other native `analyze` with no shadow record has an unknown cause
+     (attached database, sampling, or coverage). Shadow records are sampled per
+     connection (first, every 1024th, first-seen correlation key), so their
+     absence proves nothing.
+3. Time the candidate. Stop PMS and record the SHA-256 of
+   `/usr/lib/plexmediaserver/lib/libsqlite3.so`. Time the literal
+   `ANALYZE main.sqlite_stat4` through the `Plex SQLite` binary inside the
+   census container, which loads that library, the only Plex replacement
+   target. Before timing, confirm the binary loads the shipped library:
+   `PRAGMA compile_options` through it lists `ENABLE_STAT4` (the vendor library
+   has no STAT4), and the SHA-256 equals the installed artifact's. The release
+   static CLI is a different artifact and is not used for this timing. The
+   literal needs no gate and cannot time a native statement by mistake.
+
+The operator decides activation from these numbers; no numeric threshold for
+"significantly faster" exists.
 
 ## Emby FTS Search Rewrite
 

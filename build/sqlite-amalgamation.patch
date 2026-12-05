@@ -110,15 +110,15 @@
    unsigned int prepFlags,   /* Zero or more SQLITE_PREPARE_* flags */
    sqlite3_stmt **ppStmt,    /* OUT: A pointer to the prepared statement */
    const char **pzTail       /* OUT: End of parsed string */
-@@ -187385,7 +187401,7 @@
- **    *  Recursive calls to this routine from thread X return immediately
- **       without blocking.
- */
+@@ -188708,7 +188724,7 @@
+ #endif
+   return rc;
+ }
 -SQLITE_API int sqlite3_initialize(void){
 +__attribute__((visibility("hidden"))) SQLITE_API int sqlite3_initialize_real(void){
-   MUTEX_LOGIC( sqlite3_mutex *pMainMtx; )      /* The main static mutex */
-   int rc;                                      /* Result code */
- #ifdef SQLITE_EXTRA_INIT
+   /* If this build does not support writable static data (WSD) natively
+   ** then we have to invoke the (application-supplied) WSD initialization
+   ** routine before doing anything else. */
 @@ -187621,7 +187637,7 @@
  ** threadsafe.  Failure to heed these warnings can lead to unpredictable
  ** behavior.

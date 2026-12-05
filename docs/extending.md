@@ -20,8 +20,17 @@ Use:
 Update the SQLite tuple in `pins/versions.env`: version, dotted version,
 amalgamation URL and SHA3-256, full-source URL and SHA3-256, and
 `SQLITE_SOURCE_ID`. Store the 84-byte `sqlite_source_id()` result in
-`SQLITE_SOURCE_ID` with each space encoded as `%20`. Do not copy the NEW id
-into the maintenance script or Plex phase; both read this pin.
+`SQLITE_SOURCE_ID` with each space encoded as `%20`. The maintenance script
+carries the NEW id, with spaces, as the baked `expected_source_id` literal in
+`scripts/optimize_media_servers.sh`, which `tests/check_pin_alignment.sh`
+requires to match the pin. The Plex phase reads the `source-id` row of the
+rendered manifest, whose NEW value `tools/lsio-mod/render-lsio-mod-baked-pins.sh`
+derives from this pin.
+
+Add each new `SQLITE_API` symbol in the pinned `sqlite3.h` to the global
+section of `build/libsqlite3-version-script.ld`. The library build fails before
+compiling when the pinned `sqlite3.h` declares an `SQLITE_API` symbol the
+script does not export.
 
 Then refresh the amalgamation patch and config-count pins when the new source
 requires it. Run `bash tests/check_pin_alignment.sh` before CI. The generic and
@@ -68,8 +77,9 @@ Add a Plex or Emby server version in this order.
    and live RAW matcher check before promotion. Record promotion evidence in
    the commit that changes status to `supported`.
    Gate: the verifier block below validates rendering, staging inputs, manifest
-   parsing, and selection; CI's mod smoke owns the shadow census and RAW matcher
-   check.
+   parsing, and selection. CI runs no shadow census or RAW matcher check; the
+   operator runs them under "Shadow promotion procedure" in
+   `docs/runbooks/slow-query-investigation.md`.
 7. To leave shadow mode or demote a server, remove the setting or change the
    status and recreate the container. There is no in-place rollback.
    Gate: `tests/lsio_mod_shadow_phase_test.sh` validates the disabled and

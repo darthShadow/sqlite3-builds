@@ -128,6 +128,7 @@
     sqlite3_get_table;
     sqlite3_global_recover;
     sqlite3_hard_heap_limit64;
+    sqlite3_incomplete;
     sqlite3_initialize;
     sqlite3_interrupt;
     sqlite3_is_interrupted;
@@ -194,6 +195,7 @@
     sqlite3_result_int64;
     sqlite3_result_null;
     sqlite3_result_pointer;
+    sqlite3_result_str;
     sqlite3_result_subtype;
     sqlite3_result_text;
     sqlite3_result_text16;

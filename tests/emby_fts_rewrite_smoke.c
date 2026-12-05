@@ -9,9 +9,9 @@
 #include <string.h>
 
 enum emby_smoke_rewrite_mode {
-    EMBY_SMOKE_MODE_EPISODES_LATEST = 13,
-    EMBY_SMOKE_MODE_MOVIES_LATEST = 14,
-    EMBY_SMOKE_MODE_MIXED_LATEST = 15
+    EMBY_SMOKE_MODE_EPISODES_LATEST = 14,
+    EMBY_SMOKE_MODE_MOVIES_LATEST = 15,
+    EMBY_SMOKE_MODE_MIXED_LATEST = 16
 };
 
 #ifdef EMBY_FTS_REWRITE_DIRECT_TEST
@@ -319,6 +319,10 @@ static const rsh_suite_spec emby_suite_spec;
 static void failf(const char *fmt, ...) {
     va_list ap;
 
+    /* Put stderr back first: a direct call inside an RSH_CAPTURE_STDERR run
+     * would otherwise write into the unlinked capture file and exit with
+     * the message lost. */
+    rsh_restore_active_stderr();
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -503,7 +507,12 @@ static int rsh_base_seed(sqlite3 *db, void *suite_ctx) {
         "SortParentIndexNumber INTEGER, IndexNumberEnd INTEGER, UserDataKeyId INTEGER,"
         "IsPublic INTEGER, ExtraType INTEGER, CommunityRating REAL, PremiereDate INTEGER,"
         "OfficialRating TEXT, guid TEXT, CriticRating REAL);"
-        "CREATE TABLE AncestorIds2(itemid INTEGER, AncestorId INTEGER, Distance INTEGER);"
+        /* Production shape (Emby 4.10.3.0): a STRICT WITHOUT ROWID table keyed
+         * on (ItemId, AncestorId). The FOREIGN KEY clauses are omitted: the
+         * seeds name ancestors that have no MediaItems row, and they do not
+         * change planning. The two production indexes are created by the
+         * mixed-identity profile. */
+        "CREATE TABLE AncestorIds2 (ItemId INT NOT NULL, AncestorId INT NOT NULL, Distance INT, PRIMARY KEY (ItemId, AncestorId)) STRICT, without rowid;"
         "CREATE TABLE ItemLinks2(ItemId INTEGER, LinkedId INTEGER, Type INTEGER);"
         "CREATE TABLE itemPeople2(ItemId INTEGER, PersonId INTEGER);"
         "CREATE TABLE ListItems(ListId INTEGER, ListItemId INTEGER);"
@@ -1260,6 +1269,10 @@ static void expect_mixed_latest_sql(
     const char *tail = NULL;
     sqlite3_stmt *stmt = NULL;
     int expected_binds = user_bound + limit_bound;
+    /* want_sql == sql is native SQL (shadow mode): the index and grouping
+     * checks describe the rewritten form only; every other check holds for
+     * both forms. */
+    int rewritten = strcmp(sql, want_sql) != 0;
     int i;
     int parameter = 1;
     int rc = emby_suite_spec.prepare(
@@ -1277,18 +1290,20 @@ static void expect_mixed_latest_sql(
     require_int(label, tail == sql + strlen(sql), 1);
     require_int(label, sqlite3_bind_parameter_count(stmt), expected_binds);
     require_int(label, sqlite3_column_count(stmt), 19);
-    require_int(label, count_occurrences(
-        sqlite3_sql(stmt), "INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk"
-    ), 1);
-    require_int(label, count_occurrences(
-        sqlite3_sql(stmt), "INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc"
-    ), 1);
-    if (limit_bound) {
-        require_contains(label, sqlite3_sql(stmt), "UNION ALL SELECT * FROM(");
-        require_contains(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
-    } else {
-        require_absent(label, sqlite3_sql(stmt), " Group by ");
-        require_absent(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
+    if (rewritten) {
+        require_int(label, count_occurrences(
+            sqlite3_sql(stmt), "INDEXED BY idx_dshadow_emby_latest_mixed_dcn_gk"
+        ), 1);
+        require_int(label, count_occurrences(
+            sqlite3_sql(stmt), "INDEXED BY idx_dshadow_emby_latest_mixed_gk_dc"
+        ), 1);
+        if (limit_bound) {
+            require_contains(label, sqlite3_sql(stmt), "UNION ALL SELECT * FROM(");
+            require_contains(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
+        } else {
+            require_absent(label, sqlite3_sql(stmt), " Group by ");
+            require_absent(label, sqlite3_sql(stmt), "MAX(A.DateCreated)");
+        }
     }
     for (i = 1; i <= expected_binds; i++) {
         if (sqlite3_bind_parameter_name(stmt, i) != NULL) {
@@ -2127,7 +2142,7 @@ static const char TEST_MOVIES_BAD_LIMIT[] =
     TEST_MOVIES_LIST_PREFIX
     "A.Id,A.Name,A.Path,A.ProductionYear,A.RunTimeTicks,A.ParentId,A.Images,UserDatas.IsFavorite,UserDatas.Played,UserDatas.PlaybackPositionTicks,UserDatas.AudioStreamIndex,UserDatas.SubtitleStreamIndex "
     TEST_MOVIES_FROM
-    "where A.Type=5 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by A.PresentationUniqueKey ORDER BY A.DateCreated DESC LIMIT 11";
+    "where A.Type=5 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by A.PresentationUniqueKey ORDER BY A.DateCreated DESC LIMIT 33";
 static const char TEST_MOVIES_SCALAR_BIND[] =
     "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId=? )select "
     "A.Id,A.Name,A.Path,A.ProductionYear,A.RunTimeTicks,A.ParentId,A.Images,UserDatas.IsFavorite,UserDatas.Played,UserDatas.PlaybackPositionTicks,UserDatas.AudioStreamIndex,UserDatas.SubtitleStreamIndex "
@@ -2827,7 +2842,9 @@ static void require_latest_false_guard_isolation(
         if (!prefix) failf("FATAL: malloc failed");
         memcpy(prefix, expected, prefix_len);
         prefix[prefix_len] = 0;
-        forced_prefix = replace_all(prefix, guard, "TRUE");
+        /* "(TRUE)", not "TRUE": the compact candidate writes WHEN( and
+         * WHERE( with no space, so a bare TRUE would fuse into WHENTRUE. */
+        forced_prefix = replace_all(prefix, guard, "(TRUE)");
         mutated = xasprintf("%s%s", forced_prefix, vendor_arm);
 
         vendor_probe.calls = 0;
@@ -3426,6 +3443,14 @@ static int rsh_apply_emby_d6_profile(
         );
         if (rc != SQLITE_OK) return rc;
         seed_mixed_latest_identity_rows(db);
+        /* The two production ancestor indexes (Emby 4.10.3.0,
+         * Emby.Server.Implementations.dll); the structured EQP checks name
+         * idxAncestorIds2_1 and forbid an AUTOMATIC index. */
+        exec_sql(
+            db, "ancestor-indexes",
+            "CREATE INDEX idxAncestorIds2_1 ON AncestorIds2(AncestorId,ItemId);"
+            "CREATE INDEX idxAncestorIds2_2 ON AncestorIds2(ItemId,AncestorId);"
+        );
         return SQLITE_OK;
     }
     return SQLITE_MISUSE;
@@ -6511,7 +6536,7 @@ enum emby_d5b_case_id {
     EMBY_D5B_MIXED_NEG_COALESCE,
     EMBY_D5B_MIXED_NEG_GROUP_CASE,
     EMBY_D5B_MIXED_NEG_ORDER_DESC,
-    EMBY_D5B_MIXED_NEG_LIMIT4,
+    EMBY_D5B_MIXED_NEG_LIMIT33,
     EMBY_D5B_MIXED_NEG_USER_Q1,
     EMBY_D5B_MIXED_NEG_USER_COLON,
     EMBY_D5B_MIXED_NEG_USER_AT,
@@ -6720,7 +6745,7 @@ static int rsh_matrix_assert_emby_d5b_fix(
                 ancestors, EMBY_MOVIES_LATEST_WIDE_PROJECTION, "42", "20"
             );
             outer_select = xasprintf(
-                " ) SELECT %sFROM ranked AS R",
+                ")SELECT %sFROM ranked AS R",
                 EMBY_MOVIES_LATEST_WIDE_PROJECTION
             );
             require_contains(matrix_case->label, expected, outer_select);
@@ -6895,7 +6920,7 @@ static int rsh_matrix_assert_emby_d5b_fix(
         break;
     case EMBY_D5B_FIX_NEG_BAD_LIMIT:
         sql = (char *)TEST_MOVIES_BAD_LIMIT;
-        boundary = "LIMIT 11";
+        boundary = "LIMIT 33";
         discriminator = boundary;
         break;
     case EMBY_D5B_FIX_NEG_SCALAR_NONINTEGER:
@@ -7014,11 +7039,33 @@ static void rsh_run_emby_d5b_mixed_negative(
 
     switch (matrix_case->case_id) {
     case EMBY_D5B_MIXED_NEG_TYPE8:
+        /*
+         * Type=8 alone is the Episodes-Latest grammar, and LIMIT 3 is inside
+         * the shared 1..32 literal cap, so Episodes-Latest owns this source.
+         * The mixed matcher must not claim it: the candidate must be exactly
+         * the Episodes-Latest rewrite, never the mixed one.
+         */
         base = make_mixed_latest_sql("42", "3");
-        rsh_run_emby_matrix_generated_negative(
-            context, matrix_case->label, base, "where A.Type in (8,5) ",
-            "where A.Type=8 ", "where A.Type=8 "
-        );
+        sql = replace_once(base, "where A.Type in (8,5) ", "where A.Type=8 ");
+        {
+            char *episodes_source = make_latest_sql_form(
+                EMBY_MIXED_LATEST_PROJECTION, "100", 0, "42", "3"
+            );
+            char *episodes_expected = make_latest_expected_form(
+                EMBY_MIXED_LATEST_PROJECTION, "100", "42", "3"
+            );
+            require_str_eq(matrix_case->label, sql, episodes_source);
+            require_absent(
+                matrix_case->label, episodes_expected,
+                "idx_dshadow_emby_latest_mixed_"
+            );
+            rsh_run_emby_matrix_sql_exact(
+                context, matrix_case->label, sql, episodes_expected,
+                RSH_PREPARE_V2, RSH_NBYTE_MINUS_ONE
+            );
+            free(episodes_source);
+            free(episodes_expected);
+        }
         break;
     case EMBY_D5B_MIXED_NEG_TYPE58:
         base = make_mixed_latest_sql("42", "3");
@@ -7079,10 +7126,10 @@ static void rsh_run_emby_d5b_mixed_negative(
             "ORDER BY MAX(A.DateCreated) desc"
         );
         break;
-    case EMBY_D5B_MIXED_NEG_LIMIT4:
+    case EMBY_D5B_MIXED_NEG_LIMIT33:
         base = make_mixed_latest_sql("42", "3");
         rsh_run_emby_matrix_generated_negative(
-            context, matrix_case->label, base, "LIMIT 3", "LIMIT 4", "LIMIT 4"
+            context, matrix_case->label, base, "LIMIT 3", "LIMIT 33", "LIMIT 33"
         );
         break;
     case EMBY_D5B_MIXED_NEG_USER_Q1:
@@ -7159,12 +7206,13 @@ static int rsh_assert_emby_d5b_mixed_probe(
             "dashboard-mixed-disabled/probes",
             emby_d5b_mixed_probe.reads, 0
         );
-    } else if (matrix_case->case_id >= EMBY_D5B_MIXED_NEG_TYPE8 &&
+    } else if (matrix_case->case_id >= EMBY_D5B_MIXED_NEG_TYPE58 &&
                matrix_case->case_id <= EMBY_D5B_MIXED_NEG_TYPE856 &&
                emby_d5b_mixed_probe.reads - before != expected_delta) {
         failf(
-            "FAIL [%s/probe]: expected=%d actual=%d",
-            matrix_case->label, before, emby_d5b_mixed_probe.reads
+            "FAIL [%s/probe]: expected_delta=%d actual_delta=%d",
+            matrix_case->label, expected_delta,
+            emby_d5b_mixed_probe.reads - before
         );
     }
     return SQLITE_OK;
@@ -7642,7 +7690,7 @@ EMBY_DEFINE_MATRIX_AXIS_3(
     emby_d5b_mixed_negatives_2,
     "dashboard-mixed-negative-6", EMBY_D5B_MIXED_NEG_GROUP_CASE,
     "dashboard-mixed-negative-7", EMBY_D5B_MIXED_NEG_ORDER_DESC,
-    "dashboard-mixed-negative-8", EMBY_D5B_MIXED_NEG_LIMIT4
+    "dashboard-mixed-negative-8", EMBY_D5B_MIXED_NEG_LIMIT33
 );
 EMBY_DEFINE_MATRIX_AXIS_3(
     emby_d5b_mixed_negatives_3,
@@ -7823,7 +7871,7 @@ static const char emby_d5c_episode_order_needle[] =
 static const char emby_d5c_episode_order_replacement[] =
     " ORDER BY A.DateCreated DESC";
 static const char emby_d5c_episode_limit_needle[] = " LIMIT 12";
-static const char emby_d5c_episode_limit_replacement[] = " LIMIT 11";
+static const char emby_d5c_episode_limit_replacement[] = " LIMIT 33";
 
 static const char *const emby_d5c_episode_structural_needles[] = {
     emby_d5c_episode_projection_needle,
@@ -7849,7 +7897,7 @@ static const char emby_d5c_movie_order_needle[] =
 static const char emby_d5c_movie_order_replacement[] =
     " ORDER BY A.Name DESC";
 static const char emby_d5c_movie_limit_needle[] = " LIMIT 12";
-static const char emby_d5c_movie_limit_replacement[] = " LIMIT 21";
+static const char emby_d5c_movie_limit_replacement[] = " LIMIT 33";
 static const char emby_d5c_movie_anchor_needle[] =
     "AND A.Id in WithAncestors";
 static const char emby_d5c_movie_anchor_replacement[] =
@@ -7921,7 +7969,7 @@ static int rsh_matrix_assert_emby_d5c_matcher_negatives(
 ) {
     const emby_matrix_case *matrix_case = rsh_emby_matrix_case(context);
     sqlite3 *candidate = rsh_context_db(context, "candidate");
-    char *episodes = make_latest_sql("A.Id ", "12");
+    char *episodes = make_latest_sql_form("A.Id ", "100", 0, "42", "12");
     char *movies = make_movies_latest_sql(1, "100", "42", "12");
     size_t i;
 
@@ -7950,7 +7998,16 @@ static int rsh_matrix_assert_emby_d5c_matcher_negatives(
                             sizeof(emby_d5c_bind_needles[0]); c++) {
             const char *base = c < 4 ? episodes : movies;
             char label[128];
-            char *replacement = xasprintf(
+            char *replacement;
+
+            /* A bare ? in the LIMIT slot is admitted (bound LIMIT, docs
+             * rewrite-engine.md); those two cells are asserted as exact
+             * bound rewrites after this rejection window. */
+            if (emby_d5c_binds[i] == emby_d5c_bind_qmark &&
+                emby_d5c_bind_needles[c] == emby_d5c_bind_limit_needle) {
+                continue;
+            }
+            replacement = xasprintf(
                 emby_d5c_bind_replacement_formats[c], emby_d5c_binds[i]
             );
 
@@ -7971,6 +8028,40 @@ static int rsh_matrix_assert_emby_d5c_matcher_negatives(
     );
     fprintf(stderr, "%s\n", emby_d5c_bind_capture_end_marker);
     fflush(stderr);
+
+    {
+        char *episodes_bound = replace_once(
+            episodes, emby_d5c_bind_limit_needle, "LIMIT ?"
+        );
+        char *movies_bound = replace_once(
+            movies, emby_d5c_bind_limit_needle, "LIMIT ?"
+        );
+        char *episodes_source = make_latest_sql_form(
+            "A.Id ", "100", 0, "42", "?"
+        );
+        char *movies_source = make_movies_latest_sql(1, "100", "42", "?");
+        char *episodes_expected = make_latest_expected_form(
+            "A.Id ", "100", "42", "?"
+        );
+        char *movies_expected = make_movies_latest_expected("100", "42", "?");
+
+        require_str_eq("dashboard-bind-0-3/source", episodes_bound, episodes_source);
+        require_str_eq("dashboard-bind-0-7/source", movies_bound, movies_source);
+        rsh_run_emby_matrix_sql_exact(
+            context, "dashboard-bind-0-3", episodes_bound, episodes_expected,
+            RSH_PREPARE_V2, RSH_NBYTE_MINUS_ONE
+        );
+        rsh_run_emby_matrix_sql_exact(
+            context, "dashboard-bind-0-7", movies_bound, movies_expected,
+            RSH_PREPARE_V2, RSH_NBYTE_MINUS_ONE
+        );
+        free(episodes_bound);
+        free(movies_bound);
+        free(episodes_source);
+        free(movies_source);
+        free(episodes_expected);
+        free(movies_expected);
+    }
 
     for (i = 0; i < sizeof(emby_d5c_episode_structural_needles) /
                         sizeof(emby_d5c_episode_structural_needles[0]); i++) {
@@ -9878,7 +9969,7 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
         db, "obs-dashboard-capture-miss", latest_miss_sql, -1, 2,
         latest_miss_sql, 0
     );
-    latest_unsupported_sql = make_latest_sql("A.Id ", "11");
+    latest_unsupported_sql = make_latest_sql("A.Id ", "33");
     expect_sql(
         db, "obs-dashboard-limit-unsupported", latest_unsupported_sql,
         -1, 2, latest_unsupported_sql, 0
@@ -9911,7 +10002,7 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
         db, "obs-dashboard-movies-capture-miss", movies_miss_sql, -1, 2,
         movies_miss_sql, 0
     );
-    movies_unsupported_sql = make_movies_latest_sql(1, "100", "42", "21");
+    movies_unsupported_sql = make_movies_latest_sql(1, "100", "42", "33");
     expect_sql(
         db, "obs-dashboard-movies-limit-unsupported",
         movies_unsupported_sql, -1, 2, movies_unsupported_sql, 0
@@ -10590,13 +10681,29 @@ static int rsh_custom_adapter_emby_shadow_log_assert(
         "event=rewrite_shadowed target=emby mode=dashboard+movies_latest",
         "event=rewrite_shadowed target=emby mode=dashboard+mixed_latest"
     };
+    /*
+     * The shadow sampler is per connection: each connection logs its first
+     * record per mode. fts+membership is shadowed on two connections (the
+     * primary producer and the shadow-result-parity phase); every other mode
+     * on the primary connection only.
+     */
+    static const int want[] = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     size_t i;
 
     (void)immutable_data;
+    if (sizeof(want) / sizeof(want[0]) != sizeof(needles) / sizeof(needles[0])) {
+        failf("FAIL [shadow-all-modes-log/want-table]");
+    }
     for (i = 0; i < sizeof(needles) / sizeof(needles[0]); i++) {
+        /* Count the mode followed by the next field's space, so
+         * fanout+resume does not also count fanout+resume_simple. */
+        char *spaced = xasprintf("%s ", needles[i]);
+
         require_int(
-            needles[i], count_occurrences(context->captured_stderr, needles[i]), 1
+            needles[i], count_occurrences(context->captured_stderr, spaced),
+            want[i]
         );
+        free(spaced);
     }
     require_absent(
         "shadow-all-modes/no-applied", context->captured_stderr,
@@ -10625,6 +10732,25 @@ static const rsh_case_spec emby_shadow_result_parity_cases[] = {
     }
 };
 
+static const rsh_case_spec emby_shadow_off_result_parity_cases[] = {
+    {
+        .label = "shadow-off-fts-result-parity",
+        .kind = RSH_CASE_CONTRACT_PARITY,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.contract_parity = {
+            .vendor_role = "vendor",
+            .candidate_role = "candidate",
+            .vendor_sql = emby_d6_row_parity_ordered_sql,
+            .candidate_source_sql = emby_d6_row_parity_ordered_sql,
+            .expected_candidate_sql = emby_d6_row_parity_ordered_expected_sql,
+            .prepare = EMBY_PREPARE_V2,
+            .bind = bind_search_term,
+            .bind_ctx = (void *)"(\"alpha\"*) OR (\"alpha\"*)",
+            .minimum_rows = 5
+        }
+    }
+};
+
 static const rsh_phase_spec emby_shadow_phases[] = {
     {
         .label = "shadow-all-modes",
@@ -10643,6 +10769,33 @@ static const rsh_phase_spec emby_shadow_phases[] = {
         .cases = emby_shadow_result_parity_cases,
         .case_count = sizeof(emby_shadow_result_parity_cases) /
                       sizeof(emby_shadow_result_parity_cases[0])
+    }
+};
+
+/*
+ * Shadow control runs (shadow mode off) apply rewrites: they run the primary
+ * producer and a result-parity phase whose candidate expects the rewritten
+ * SQL. The shadow-result-parity phase asserts shadow semantics (original SQL)
+ * and does not apply here.
+ */
+static const rsh_phase_spec emby_shadow_control_phases[] = {
+    {
+        .label = "shadow-control",
+        .dbs = emby_d8_observability_primary_dbs,
+        .db_count = sizeof(emby_d8_observability_primary_dbs) /
+                    sizeof(emby_d8_observability_primary_dbs[0]),
+        .cases = emby_d8_observability_primary_cases,
+        .case_count = sizeof(emby_d8_observability_primary_cases) /
+                      sizeof(emby_d8_observability_primary_cases[0])
+    },
+    {
+        .label = "shadow-off-result-parity",
+        .dbs = emby_d6_row_parity_dbs,
+        .db_count = sizeof(emby_d6_row_parity_dbs) /
+                    sizeof(emby_d6_row_parity_dbs[0]),
+        .cases = emby_shadow_off_result_parity_cases,
+        .case_count = sizeof(emby_shadow_off_result_parity_cases) /
+                      sizeof(emby_shadow_off_result_parity_cases[0])
     }
 };
 
@@ -11882,19 +12035,19 @@ static const rsh_run_spec emby_runs[] = {
     ),
     NATIVE_RUN(
         "shadow-unset-control", emby_shadow_unset_control_env,
-        emby_shadow_phases
+        emby_shadow_control_phases
     ),
     NATIVE_RUN(
         "shadow-one-control", emby_shadow_one_control_env,
-        emby_shadow_phases
+        emby_shadow_control_phases
     ),
     NATIVE_RUN(
         "shadow-empty-control", emby_shadow_empty_control_env,
-        emby_shadow_phases
+        emby_shadow_control_phases
     ),
     NATIVE_RUN(
         "shadow-false-control", emby_shadow_false_control_env,
-        emby_shadow_phases
+        emby_shadow_control_phases
     ),
     NATIVE_EXEC_LOG_RUN(
         "observability-master-disabled", emby_d8_master_disabled_env,

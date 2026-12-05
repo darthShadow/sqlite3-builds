@@ -11,7 +11,7 @@ milestone lands.
 ## 1. Build / variant
 
 - Plex variant builds under
-  `BASEIMAGE_ALPINE=ghcr.io/linuxserver/baseimage-alpine:3.23`. Generic variant
+  `BASEIMAGE_ALPINE=ghcr.io/linuxserver/baseimage-alpine:3.24`. Generic variant
   is two-step: `BASEIMAGE_UBUNTU` builds the content-addressed GHCR generic
   base, and `docker-library/Dockerfile` consumes dynamic `BASE_IMAGE` for the
   per-run library build. Multi-stage `docker-library/Dockerfile` selects via
@@ -119,8 +119,8 @@ milestone lands.
 - Plex library replacement target: exactly
   `/usr/lib/plexmediaserver/lib/libsqlite3.so`.
 - Emby library replacement target comes from the selected `artifact` row
-  `target_path`; current supported Emby rows use
-  `/app/emby/lib/libsqlite3.so.3.49.2`.
+  `target_path`; 4.9.x rows use `/app/emby/lib/libsqlite3.so.3.49.2` and
+  4.10.3 rows use `/app/emby/lib/libsqlite3.so.3.53.4`.
 - JF deployment is unsupported until a current design and validation plan land.
 - Plex ICU runtime files MUST NOT be replaced, renamed, moved, deleted, or
   overwritten. Mod code may only read and verify `libicu*plex.so.69`.
@@ -242,16 +242,19 @@ milestone lands.
 - `sqlite3_enable_shared_cache` no-op stub at `src/auto_extension.c:7-16`
   is load-bearing for the Plex variant. **KEEP byte-for-byte intact.**
 - `build/libsqlite3-version-script.ld` is load-bearing for symbol-export
-  discipline: exact list from the pinned `sqlite3.h` plus
+  discipline: the pinned `sqlite3.h` `SQLITE_API` names plus
   `auto_extension_path_is_target`, `auto_extension_sorterref_cfg_rc`,
   `auto_extension_pmasz_cfg_rc`, and `sqlite3_enable_shared_cache`, then
-  `local: *;` to deny everything else including `mi_*`. The post-link
-  hidden-symbol deny gate in `build/Build.sh:265-288` (including
+  `local: *;` to deny everything else including `mi_*`. `build/Build.sh` fails
+  the build before compiling when the pinned `sqlite3.h` declares an
+  `SQLITE_API` symbol the script's global section does not export; the check
+  runs one direction only, so it is not an exact-list check. The post-link
+  hidden-symbol deny gate in `build/Build.sh:440-464` (including
   `plex_fts_rewrite_prepare`, `emby_fts_rewrite_prepare`, `fts_lex_init`,
   `fts_lex_token_text_eq`, `fts_lex_next_token`,
   `fts_lex_shape_key`, `fts_lex_match_rhs_is_complete`, and
   `fts_rewrite_db_basename_matches`) stays adjacent to the preserved
-  `build/Build.sh:255-264`
+  `build/Build.sh:430-439`
   `_real` gates as belt-and-braces.
 - Initialize/config/db-config/open `SQLITE_API` wrappers in
   `src/observability.c` MUST chain to `*_real` and return its result
@@ -263,9 +266,9 @@ milestone lands.
   intentionally prepare scalar-plus-membership, fan-out, or dashboard Latest
   rewrites and enabled Plex matches intentionally prepare the
   `unlikely(tag_type=<value>)`, GUID-LIKE NULL-guard, taggings-membership
-  conjunct, or On-Deck ranked-subquery rewrite. Rewrite-success logging is
-  emitted only after the rewritten statement is the returned statement.
-  Applied records combine
+  conjunct, On-Deck ranked-subquery rewrite, or (opt-in) app-ANALYZE stats
+  reload. Rewrite-success logging is emitted only after the rewritten
+  statement is the returned statement. Applied records combine
   per-connection/per-mode first-and-every-1024th sampling with a bounded
   per-connection first-seen-`corr` set. Full emitted records use
   `sample=first`, `sample=periodic`, or `sample=new`; a full or unavailable set
@@ -438,6 +441,16 @@ milestone lands.
   `SQLITE3_DISABLE_PLEX_FTS_REWRITE`.
   The On-Deck id-list and threshold arms both run whenever the base On-Deck
   rewrite is enabled.
+  The Plex app-ANALYZE rewrite is opt-in:
+  `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE=0` enables; unset, literal `1`,
+  and every other value disable. It rewrites a bare `ANALYZE` or `ANALYZE main`
+  on the Plex library database to `ANALYZE main.sqlite_stat4`, fails open at
+  prepare, and is independent of `SQLITE3_DISABLE_AUTOPRAGMA` and
+  `SQLITE3_DISABLE_PLEX_FTS_REWRITE`. It never rewrites runtime optimize's own
+  statements (`runtime_optimize_in_progress()` is checked at prepare). A bare
+  `ANALYZE` stays native when a database is attached at prepare; the rule is
+  checked at prepare only, so a database attached after prepare is not
+  analyzed when SQLite reprepares the stored replacement.
 - Literal `SQLITE3_DISABLE_REWRITE_APPLIED_SQL=1` omits source and rewritten
   SQL text from every emitted applied record; unset, literal `0`, and every
   other value retain it on `sample=first`, `sample=periodic`, and

@@ -93,6 +93,126 @@ adapter_body_violations() {
   extract_adapter_bodies "$@" | grep -E -- "${forbidden_api_pattern}"
 }
 
+# A suite-level failf() that writes to stderr before rsh_restore_active_stderr()
+# loses its message inside an RSH_CAPTURE_STDERR run: stderr then points at an
+# unlinked capture file that dies with the child. Print a line for each failf
+# definition whose body does not call the restore before its first stderr use
+# (comment lines are skipped). Order is judged by position, so a stderr write
+# that precedes the restore call on the same line is rejected like one on an
+# earlier line. A failf whose body does not close before the file ends cannot
+# be ordered and is rejected.
+failf_restore_violations() {
+  awk '
+    function brace_delta(text, copy, opens, closes) {
+      copy = text
+      opens = gsub(/\{/, "", copy)
+      copy = text
+      closes = gsub(/\}/, "", copy)
+      return opens - closes
+    }
+    function finish(closed) {
+      if (!closed) {
+        print def_file ":" def_line ": failf body does not close; stderr use order cannot be established"
+        violations++
+      } else if (!restored) {
+        print def_file ":" def_line ": failf does not call rsh_restore_active_stderr() before its first stderr use"
+        violations++
+      }
+      active = 0
+    }
+    FNR == 1 && active { finish(0) }
+    {
+      line = $0
+      if (!active) {
+        if (line !~ /^static[[:space:]]+void[[:space:]]+failf[[:space:]]*\(/) next
+        active = 1
+        def_file = FILENAME
+        def_line = FNR
+        depth = 0
+        opened = 0
+        restored = 0
+        written = 0
+      }
+      if (line !~ /^[[:space:]]*(\/\*|\*|\/\/)/) {
+        if (!restored && !written) {
+          masked = line
+          gsub(/rsh_restore_active_stderr[[:space:]]*\(\)/, "@RESTORE@", masked)
+          restore_at = index(masked, "@RESTORE@")
+          stderr_at = index(masked, "stderr")
+          if (stderr_at != 0 && (restore_at == 0 || stderr_at < restore_at)) {
+            written = 1
+          } else if (restore_at != 0) {
+            restored = 1
+          }
+        }
+      }
+      depth += brace_delta(line)
+      if (index(line, "{") != 0) opened = 1
+      if (opened && depth <= 0) finish(1)
+    }
+    END {
+      if (active) finish(0)
+      exit(violations ? 0 : 1)
+    }
+  ' "$@"
+}
+
+if ! failf_restore_violations - <<'EOF'
+static void failf(const char *fmt, ...) {
+    va_list ap;
+
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    exit(1);
+}
+EOF
+then
+  fail "failf negative demonstration did not detect a failf that writes before restoring stderr"
+fi
+printf 'failf stderr guard negative demonstration: unrestored failf rejected\n'
+
+if ! failf_restore_violations - <<'EOF'
+static void failf(const char *fmt, ...) {
+    va_list ap;
+
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap); rsh_restore_active_stderr();
+    va_end(ap);
+    exit(1);
+}
+EOF
+then
+  fail "failf negative demonstration did not detect a stderr write that precedes the restore on the same line"
+fi
+printf 'failf stderr guard negative demonstration: same-line write before restore rejected\n'
+
+if ! failf_restore_violations - <<'EOF'
+static void failf(const char *fmt, ...) {
+    va_list ap;
+
+    va_start(ap, fmt);
+EOF
+then
+  fail "failf negative demonstration did not detect a failf body that never closes"
+fi
+printf 'failf stderr guard negative demonstration: unterminated failf rejected\n'
+
+if failf_restore_violations - <<'EOF'
+static void failf(const char *fmt, ...) {
+    va_list ap;
+
+    rsh_restore_active_stderr(); va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    exit(1);
+}
+EOF
+then
+  fail "failf positive demonstration: a failf that restores before writing was rejected"
+fi
+printf 'failf stderr guard positive demonstration: restore before write accepted\n'
+
 if ! adapter_body_violations - <<'EOF'
 static int rsh_custom_adapter_guard_negative_demo(
     const rsh_case_context *context,
@@ -114,6 +234,20 @@ if adapter_name_violations "${sources[@]}"; then
 fi
 if adapter_body_violations "${sources[@]}"; then
   fail "custom assertion adapter references a runner-owned lifecycle API"
+fi
+
+harness_sources=()
+while IFS= read -r source; do
+  harness_sources+=("${source}")
+done < <(grep -l -- '#include "rewrite_smoke_harness.h"' "${repo_root}"/tests/*.c)
+if [[ ${#harness_sources[@]} -eq 0 ]]; then
+  fail "no smoke suite includes rewrite_smoke_harness.h; failf guard has no input"
+fi
+if grep -L -- '^static void failf(' "${harness_sources[@]}" | grep -q .; then
+  fail "a smoke suite that includes rewrite_smoke_harness.h defines no failf; the failf guard cannot check it"
+fi
+if failf_restore_violations "${harness_sources[@]}"; then
+  fail "a smoke suite failf writes to stderr before rsh_restore_active_stderr()"
 fi
 
 printf 'custom-adapter guard: clean tree passed\n'

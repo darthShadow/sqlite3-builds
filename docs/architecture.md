@@ -49,7 +49,7 @@ host application loads SQLite by handle rather than by symbol interposition.
 | `src/slow_query_tracker.c` | Hidden observability satellite for PROFILE-based slow-query logging and bounded per-template stats. |
 | `src/fts_lex.c` | Built into both library variants; owns the shared FTS rewrite SQL token scanner. |
 | `src/fts_lex.h` | Private shared lexer header consumed by the Plex and Emby FTS rewrite wrappers. |
-| `src/plex_fts_rewrite.c` | Built into both library variants; owns the Plex FTS prefix-tag rewrite, opt-in GUID-LIKE NULL guard, default-on taggings-membership rewrite, and opt-in On-Deck id-list/threshold rewrites. |
+| `src/plex_fts_rewrite.c` | Built into both library variants; owns the Plex FTS prefix-tag rewrite, opt-in GUID-LIKE NULL guard, default-on taggings-membership rewrite, opt-in On-Deck id-list/threshold rewrites, and the opt-in app-ANALYZE stats-reload rewrite. |
 | `src/plex_fts_rewrite.h` | Private prepare-wrapper seam header between the Emby helper and Plex rewrite helper. |
 | `src/emby_fts_rewrite.c` | Built into both library variants; owns the default-on Emby FTS scalar and fan-out rewrites plus opt-in dashboard Latest rewrites. |
 | `src/emby_fts_rewrite.h` | Private prepare-wrapper seam header between `src/observability.c` and `src/emby_fts_rewrite.c`. |
@@ -60,10 +60,10 @@ host application loads SQLite by handle rather than by symbol interposition.
 | `tests/config_after_dlopen_smoke.c` | Runtime smoke proving startup-only config remains legal after library load and before first open. |
 | `tests/shutdown_reinit_smoke.c` | Runtime smoke proving lazy auto-extension registration survives `sqlite3_shutdown()` and later reopen. |
 | `tests/icu_smoke.c` | Runtime smoke for Plex ICU collation registration and comparator use. |
-| `tests/plex_fts_rewrite_smoke.c` | Runtime smoke for Plex FTS, GUID-LIKE, taggings-membership, both On-Deck selectors, observability sampling/dedup, env/index gates, fail-open paths, and row parity. |
+| `tests/plex_fts_rewrite_smoke.c` | Runtime smoke for Plex FTS, GUID-LIKE, taggings-membership, both On-Deck selectors, the opt-in app-ANALYZE stats reload (grammar, env, attached-database and fail-open cases), observability sampling/dedup, env/index gates, fail-open paths, and row parity. |
 | `tests/emby_fts_rewrite_smoke.c` | Runtime smoke and direct canary for Emby FTS, fan-out, dashboard projection/scalar forms, observability sampling/dedup, fail-open gates, fixtures, and row parity. |
 | `tests/rewrite_smoke_harness.h` | Header-only declarative runner shared by the Plex linked, Emby linked, and Emby direct rewrite smokes; owns registry validation, child environment, managed databases, matrix phases, capture, cleanup, and PASS/SKIP rendering. |
-| `tests/check_custom_adapter_guard.sh` | Preflight lint for shared-harness custom assertions: enforces the `rsh_custom_adapter_` assignment prefix and rejects runner-owned lifecycle APIs in adapter bodies, with a planted negative demonstration. |
+| `tests/check_custom_adapter_guard.sh` | Preflight lint for shared-harness custom assertions: enforces the `rsh_custom_adapter_` assignment prefix and rejects runner-owned lifecycle APIs in adapter bodies, and requires each harness suite's `failf()` to call `rsh_restore_active_stderr()` before writing, with planted negative demonstrations. |
 | `tests/emby_fts_rewrite_prepare_bench.c` | Advisory prepare-cost bench for default-on-select, enabled-nontarget-select, enabled-emby-miss, enabled-emby-large-miss, enabled-all-large-miss, enabled-emby-match, and enabled-emby-exec-miss Emby rewrite paths. |
 | `tests/fixtures/emby-fts-rewrite/` | Raw Emby search statement fixtures and expected prepare-wrapper output for smoke and manual host-gate checks. |
 | `tests/fixtures/plex-fts-rewrite/` | Raw Plex On-Deck statement fixtures and expected prepare-wrapper output for smoke checks. |
@@ -72,10 +72,10 @@ host application loads SQLite by handle rather than by symbol interposition.
 | `tests/plex_source_id_patch_test.sh` | Unit tests for the PMS single-replace pool-site/source-id patch, idempotence, drift and failure paths, backup preservation, and Plex ICU read-only posture. |
 | `tests/sqlite_build_workflow_mod_only_test.sh` | Static workflow check for the `preflight` / `build-cli` / `build-generic` / `build-plex` job split and producer-owned smokes, minimal release assets, rendered release-notes wiring, and split `mod-build` / `mod-publish` jobs. |
 | `tests/check_obs_counts.sh` | Pre-build lint: counts `SQLITE_CONFIG_` and `SQLITE_DBCONFIG_` decode entries in `src/observability.c` against `build/expected-sqlite-*-count.txt`. |
-| `tests/check_pin_alignment.sh` | Pre-build lint: asserts mimalloc VERSION + URL + SHA512 alignment, forbids retired scalar pin keys, checks group-owned ICU source defaults and SORTERREF/PMASZ compile/runtime alignment, enforces the 15-row mode catalogue, five-mode index eligibility, exact producer map, escaped raw-literal rejection, exact Emby dashboard index-definition round trips, Episodes-Latest runtime-to-runbook SQL alignment, runbook-row and ABI-staging contracts, the custom-adapter guard workflow step, six `Load version pins` steps, workflow concurrency, the GHCR registry build-cache contract (`type=gha` forbidden; `CACHE_EXPORT_ENABLED`-gated event-ref-only exports), and all 19 project `COPY` lines after the ICU and mimalloc dependency layers. |
+| `tests/check_pin_alignment.sh` | Pre-build lint: asserts mimalloc VERSION + URL + SHA512 alignment, forbids retired scalar pin keys, checks group-owned ICU source defaults and SORTERREF/PMASZ compile/runtime alignment, enforces the 16-row mode catalogue, five-mode index eligibility, exact producer map, escaped raw-literal rejection, exact Emby dashboard index-definition round trips, Episodes-Latest runtime-to-runbook SQL alignment, runbook-row and ABI-staging contracts, the custom-adapter guard workflow step, six `Load version pins` steps, workflow concurrency, the GHCR registry build-cache contract (`type=gha` forbidden; `CACHE_EXPORT_ENABLED`-gated event-ref-only exports), and all 19 project `COPY` lines after the ICU and mimalloc dependency layers. |
 | `tests/alloc_latency_bench.c` | Advisory `sqlite3_malloc` / `sqlite3_free` microbench compiled and run in library images without failing the build. |
 | `tests/runtime_optimize_close_bench.c` | Advisory runtime optimize hook microbench for close-adjacent inline exits, compiled and run for the generic library variant on every build without failing the build. |
-| `build/libsqlite3-version-script.ld` | Library-only linker version script: pinned public `sqlite3` API exports from `sqlite3.h` plus project-required extras, then `local: *;`. |
+| `build/libsqlite3-version-script.ld` | Library-only linker version script: pinned public `sqlite3` API exports from `sqlite3.h` plus project-required extras, then `local: *;`. The `build/Build.sh` library precheck fails the build when the pinned `sqlite3.h` declares an `SQLITE_API` symbol the script's global section does not export. |
 | `tools/lsio-mod/render-lsio-mod-baked-pins.sh` | Host-runnable renderer for per-mod `baked-pins.txt` runtime SHA data. |
 | `tools/lsio-mod/stage-lsio-mod.sh` | Local and CI staging helper that assembles an ephemeral LSIO mod Docker context under `mktemp -d`. |
 | `tools/ci/render-release-notes.sh` | Renders the oldest-first non-merge commit-subject section appended to the CalVer release body. |
@@ -112,7 +112,7 @@ host application loads SQLite by handle rather than by symbol interposition.
 | Target | SQLite binding | Library file | Variant | State in this cycle |
 |---|---|---|---|---|
 | Plex | Native process using bundled `libsqlite3.so` | `/usr/lib/plexmediaserver/lib/libsqlite3.so` | `plex` | Active |
-| Emby | .NET P/Invoke into bundled SQLite | Selected artifact-row `target_path` (current rows use `/app/emby/lib/libsqlite3.so.3.49.2`) | `generic` | Active |
+| Emby | .NET P/Invoke into bundled SQLite | Selected artifact-row `target_path` (4.9.x rows use `/app/emby/lib/libsqlite3.so.3.49.2`; 4.10.3 rows use `/app/emby/lib/libsqlite3.so.3.53.4`) | `generic` | Active |
 | JF | .NET SQLitePCLRaw name lookup | `/usr/lib/jellyfin/bin/libe_sqlite3.so` | `generic` | Unsupported / out of scope |
 
 See §Out of Scope.
@@ -234,17 +234,18 @@ Observability:
   nonmatching, drift, and failure paths must prepare the original SQL unchanged;
   enabled Emby matches intentionally prepare the scalar-plus-membership,
   fan-out, or dashboard Latest rewrite; enabled Plex matches intentionally
-  prepare the `unlikely(tag_type=<value>)`, taggings-membership conjunct, or
-  On-Deck ranked-subquery rewrite. Rewrite helpers log only after the rewritten
-  statement is effectively returned or after a target-shape rewrite-path
-  failure falls back. Applied records combine a per-connection/per-mode first
-  and every 1024th sampler with a bounded per-connection first-seen-`corr` set;
-  emitted labels are `sample=first`, `sample=periodic`, and `sample=new`, and
-  every emitted record carries the full bounded SQL fields unless their text is
-  disabled. Capture misses allocate and log the full uncapped source SQL on the
-  low-volume miss path with first-failure `sub_reason`, length, and correlation
-  fields; allocation or record-size failure falls back to a bounded diagnostic
-  without affecting prepare behavior.
+  prepare the `unlikely(tag_type=<value>)`, taggings-membership conjunct,
+  On-Deck ranked-subquery rewrite, or app-ANALYZE stats reload. Rewrite helpers
+  log only after the rewritten statement is effectively returned or after a
+  target-shape rewrite-path failure falls back. Applied records combine a
+  per-connection/per-mode first and every 1024th sampler with a bounded
+  per-connection first-seen-`corr` set; emitted labels are `sample=first`,
+  `sample=periodic`, and `sample=new`, and every emitted record carries the full
+  bounded SQL fields unless their text is disabled. Capture misses allocate and
+  log the full uncapped source SQL on the low-volume miss path with
+  first-failure `sub_reason`, length, and correlation fields; allocation or
+  record-size failure falls back to a bounded diagnostic without affecting
+  prepare behavior.
 - Observability logging must not inject config, db-config, open-flag,
   filename, handle, or return-code behavior.
 - Trace registration failure must log and continue; it must never fail

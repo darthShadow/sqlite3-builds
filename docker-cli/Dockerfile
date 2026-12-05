@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.5
 # WHY: BuildKit syntax enables the cache mount used by the CLI build step.
-FROM ghcr.io/linuxserver/baseimage-alpine:3.23
+FROM ghcr.io/linuxserver/baseimage-alpine:3.24
 
 LABEL org.sqlite.static.binary.linux.x86_64.dockerfile.version="2.0.0"
 

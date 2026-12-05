@@ -291,6 +291,10 @@ static const rsh_suite_spec plex_suite_spec;
 
 static void failf(const char *fmt, ...) {
     va_list ap;
+    /* Put stderr back first: a direct call inside an RSH_CAPTURE_STDERR run
+     * would otherwise write into the unlinked capture file and exit with
+     * the message lost. */
+    rsh_restore_active_stderr();
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
@@ -575,7 +579,10 @@ static int rsh_base_seed(sqlite3 *db, void *suite_ctx) {
 enum {
     PLEX_PROFILE_TAG_MEMBERSHIP_INDEX = 1,
     PLEX_PROFILE_ONDECK_INDEX,
-    PLEX_PROFILE_TAG_ROW_PARITY
+    PLEX_PROFILE_TAG_ROW_PARITY,
+    PLEX_PROFILE_STALE_STATS,
+    PLEX_PROFILE_STALE_STATS_ATTACHED,
+    PLEX_PROFILE_STAT1_ONLY
 };
 
 static int rsh_apply_plex_profile(
@@ -591,7 +598,10 @@ static rsh_apply_profile_fn rsh_resolve_setup_profile(
     (void)suite_ctx;
     if (profile == PLEX_PROFILE_TAG_MEMBERSHIP_INDEX ||
         profile == PLEX_PROFILE_ONDECK_INDEX ||
-        profile == PLEX_PROFILE_TAG_ROW_PARITY) {
+        profile == PLEX_PROFILE_TAG_ROW_PARITY ||
+        profile == PLEX_PROFILE_STALE_STATS ||
+        profile == PLEX_PROFILE_STALE_STATS_ATTACHED ||
+        profile == PLEX_PROFILE_STAT1_ONLY) {
         return rsh_apply_plex_profile;
     }
     return NULL;
@@ -609,13 +619,43 @@ static void create_ondeck_index(sqlite3 *db) {
              "ON metadata_item_views(account_id, grandparent_guid);");
 }
 
+/*
+ * Stale-statistics fixture for the app-ANALYZE runs. The connection is already
+ * open at the target basename, so the statistics come from a targeted
+ * ANALYZE of one table: its grammar admits only a bare ANALYZE or
+ * ANALYZE main, so the targeted form is never rewritten and writes real
+ * sqlite_stat1 and sqlite_stat4 rows. Growing the table afterwards leaves
+ * both stat tables stale: the index row reads "8 1" until a native ANALYZE
+ * refreshes it to "24 1".
+ */
+static void create_stale_stats(sqlite3 *db) {
+    exec_sql(db, "stale-stats/analyze", "ANALYZE metadata_items;");
+    exec_sql(
+        db, "stale-stats/grow",
+        "WITH RECURSIVE n(i) AS "
+        "(SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 1015) "
+        "INSERT INTO metadata_items"
+        "(id,library_section_id,metadata_type,guid,parent_id,title_sort,"
+        "originally_available_at) "
+        "SELECT i,1,1,'plex://item/' || i,NULL,'Item ' || i,i FROM n;"
+    );
+}
+
 static int rsh_apply_plex_profile(
     sqlite3 *db,
     int profile,
     void *suite_ctx
 ) {
     (void)suite_ctx;
-    if (profile == PLEX_PROFILE_TAG_MEMBERSHIP_INDEX) {
+    if (profile == PLEX_PROFILE_STALE_STATS) {
+        create_stale_stats(db);
+    } else if (profile == PLEX_PROFILE_STALE_STATS_ATTACHED) {
+        create_stale_stats(db);
+        exec_sql(db, "stale-stats/attach", "ATTACH DATABASE ':memory:' AS aux;");
+    } else if (profile == PLEX_PROFILE_STAT1_ONLY) {
+        create_stale_stats(db);
+        exec_sql(db, "stat1-only/drop-stat4", "DROP TABLE sqlite_stat4;");
+    } else if (profile == PLEX_PROFILE_TAG_MEMBERSHIP_INDEX) {
         create_tag_membership_index(db);
     } else if (profile == PLEX_PROFILE_ONDECK_INDEX) {
         create_ondeck_index(db);
@@ -1141,11 +1181,14 @@ static const char *const plex_controlled_env_gates[] = {
     "SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE",
     "SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE",
     "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
+    "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
     "SQLITE3_DISABLE_SHADOW_MODE"
 };
 
 #define PLEX_ENV_UNSET(gate_name) \
     {.name = (gate_name), .value = {.state = RSH_ENV_UNSET}}
+#define PLEX_ENV_EMPTY(gate_name) \
+    {.name = (gate_name), .value = {.state = RSH_ENV_EMPTY}}
 #define PLEX_ENV_SET(gate_name, gate_value) \
     {.name = (gate_name), \
      .value = {.state = RSH_ENV_VALUE, .value = (gate_value)}}
@@ -1156,6 +1199,7 @@ static const char *const plex_controlled_env_gates[] = {
     PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"), \
     PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE_SAMPLING"), \
     PLEX_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE"), \
     PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 
 static const rsh_env_assignment plex_fts_default_env[] = {
@@ -1281,6 +1325,7 @@ static const rsh_env_assignment plex_shadow_env[] = {
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE", "0"),
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE", "0"),
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_ONDECK_REWRITE", "0"),
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE"),
     PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "0")
 };
 
@@ -1295,6 +1340,7 @@ static const rsh_env_assignment plex_shadow_env[] = {
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE", "0"), \
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE", "0"), \
     PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_ONDECK_REWRITE", "0"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE"), \
     shadow_assignment
 
 static const rsh_env_assignment plex_shadow_unset_control_env[] = {
@@ -1307,7 +1353,7 @@ static const rsh_env_assignment plex_shadow_one_control_env[] = {
 };
 static const rsh_env_assignment plex_shadow_empty_control_env[] = {
     PLEX_SHADOW_CONTROL_ENV(
-        PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "")
+        PLEX_ENV_EMPTY("SQLITE3_DISABLE_SHADOW_MODE")
     )
 };
 static const rsh_env_assignment plex_shadow_false_control_env[] = {
@@ -1315,6 +1361,63 @@ static const rsh_env_assignment plex_shadow_false_control_env[] = {
         PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "false")
     )
 };
+
+/*
+ * App-ANALYZE runs list every controlled gate exactly once. The four other
+ * rewrite families are disabled with literal 1, so only the app ANALYZE gate
+ * and the shadow switch vary.
+ */
+#define PLEX_APP_ANALYZE_ENV(observability, app_analyze_gate, shadow_gate) \
+    PLEX_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"), \
+    observability, \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE_SAMPLING"), \
+    PLEX_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_FTS_REWRITE", "1"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE", "1"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE", "1"), \
+    PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_ONDECK_REWRITE", "1"), \
+    app_analyze_gate, \
+    shadow_gate
+
+static const rsh_env_assignment plex_app_analyze_unset_env[] = {
+    PLEX_APP_ANALYZE_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"),
+        PLEX_ENV_UNSET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE"),
+        PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
+    )
+};
+static const rsh_env_assignment plex_app_analyze_one_env[] = {
+    PLEX_APP_ANALYZE_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"),
+        PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", "1"),
+        PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
+    )
+};
+static const rsh_env_assignment plex_app_analyze_garbage_env[] = {
+    PLEX_APP_ANALYZE_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"),
+        PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", "false"),
+        PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
+    )
+};
+static const rsh_env_assignment plex_app_analyze_enabled_env[] = {
+    PLEX_APP_ANALYZE_ENV(
+        PLEX_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"),
+        PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", "0"),
+        PLEX_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
+    )
+};
+static const rsh_env_assignment plex_app_analyze_shadow_env[] = {
+    PLEX_APP_ANALYZE_ENV(
+        PLEX_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"),
+        PLEX_ENV_SET("SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE", "0"),
+        PLEX_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "0")
+    )
+};
+
+#undef PLEX_APP_ANALYZE_ENV
 
 #undef PLEX_SHADOW_CONTROL_ENV
 
@@ -1361,6 +1464,10 @@ static const rsh_env_assignment plex_exec_fts_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
         .value = {.state = RSH_ENV_UNSET}
     },
     {
@@ -1411,6 +1518,10 @@ static const rsh_env_assignment plex_exec_guid_like_env[] = {
         .value = {.state = RSH_ENV_VALUE, .value = "1"}
     },
     {
+        .name = "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
         .name = "SQLITE3_DISABLE_SHADOW_MODE",
         .value = {.state = RSH_ENV_UNSET}
     }
@@ -1455,6 +1566,10 @@ static const rsh_env_assignment plex_exec_tag_visible_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
         .value = {.state = RSH_ENV_UNSET}
     },
     {
@@ -1505,6 +1620,10 @@ static const rsh_env_assignment plex_exec_tag_suppressed_env[] = {
         .value = {.state = RSH_ENV_VALUE, .value = "1"}
     },
     {
+        .name = "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
         .name = "SQLITE3_DISABLE_SHADOW_MODE",
         .value = {.state = RSH_ENV_UNSET}
     }
@@ -1549,6 +1668,10 @@ static const rsh_env_assignment plex_exec_ondeck_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
         .value = {.state = RSH_ENV_UNSET}
     },
     {
@@ -1939,10 +2062,21 @@ static int rsh_custom_adapter_shadow_log_assert(
         "event=rewrite_shadowed target=plex mode=taggings+membership",
         "event=rewrite_shadowed target=plex mode=ondeck"
     };
+    /*
+     * The shadow sampler is per connection: each connection logs its first
+     * record per mode. fts+tag_type is shadowed on two connections (the
+     * shadow-fts phase and the shadow-result-parity phase, each of which
+     * opens the candidate database); every other mode on one connection.
+     */
+    static const int want[] = {2, 1, 1, 1};
     const char *log_text = context->captured_stderr;
     size_t i;
 
     (void)immutable_data;
+    if (sizeof(want) / sizeof(want[0]) != sizeof(cases) / sizeof(cases[0]) ||
+        sizeof(modes) / sizeof(modes[0]) != sizeof(cases) / sizeof(cases[0])) {
+        failf("FAIL [shadow/want-table]");
+    }
     for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         char *source_field = make_shadow_log_sql_field(
             "source_sql=", cases[i]->sql
@@ -1950,14 +2084,565 @@ static int rsh_custom_adapter_shadow_log_assert(
         char *candidate_field = make_shadow_log_sql_field(
             " sql=", cases[i]->rewritten_sql
         );
-        require_occurrences(cases[i]->label, log_text, modes[i], 1);
+        require_occurrences(cases[i]->label, log_text, modes[i], want[i]);
         require_same_line(cases[i]->label, log_text, modes[i], source_field);
         require_same_line(cases[i]->label, log_text, modes[i], candidate_field);
         free(source_field);
         free(candidate_field);
     }
-    require_occurrences("shadow/first-samples", log_text, "sample=first", 4);
+    require_occurrences("shadow/first-samples", log_text, "sample=first", 5);
     require_absent("shadow/no-applied", log_text, "event=rewrite_applied");
+    return SQLITE_OK;
+}
+
+/*
+ * Opt-in Plex app ANALYZE rewrite. Check 1 (grammar, tail, length guard),
+ * check 2 (environment and statistics matrix) and check 4 (attached database
+ * at prepare). The Plex build rewrites a bare ANALYZE or ANALYZE main to
+ * ANALYZE main.sqlite_stat4; every other build keeps the native statement.
+ */
+#define APP_ANALYZE_REWRITTEN_SQL "ANALYZE main.sqlite_stat4"
+#define APP_ANALYZE_INDEX "index_metadata_items_on_guid"
+#define APP_ANALYZE_STALE_STAT "8 1"
+#define APP_ANALYZE_FRESH_STAT "24 1"
+
+typedef struct app_analyze_stats {
+    int stat1_present;
+    int stat4_present;
+    int stat1_rows;
+    int stat4_rows;
+    uint64_t stat1_hash;
+    uint64_t stat4_hash;
+    char index_stat[32];
+} app_analyze_stats;
+
+typedef enum app_analyze_expect {
+    APP_ANALYZE_REFRESH = 0,
+    APP_ANALYZE_REWRITE_ON_PLEX,
+    APP_ANALYZE_POPULATE
+} app_analyze_expect;
+
+typedef struct app_analyze_stats_case {
+    const char *sql;
+    app_analyze_expect expect;
+    int stat1_before;
+    int stat4_before;
+} app_analyze_stats_case;
+
+typedef struct app_analyze_row {
+    const char *label;
+    const char *sql;
+    size_t len;
+    int rewrite;
+    int has_nul;
+    int tail;
+} app_analyze_row;
+
+static void app_analyze_label(
+    char *out,
+    size_t out_n,
+    const char *run,
+    const char *part
+) {
+    int n = snprintf(out, out_n, "%s/%s", run, part);
+    if (n < 0 || (size_t)n >= out_n) failf("FATAL: app-analyze label too long");
+}
+
+static uint64_t app_analyze_hash_text(uint64_t hash, const char *text) {
+    size_t i;
+
+    if (!text) text = "(null)";
+    for (i = 0; text[i]; i++) {
+        hash ^= (unsigned char)text[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    hash ^= 0x1fu;
+    hash *= UINT64_C(1099511628211);
+    return hash;
+}
+
+static int app_analyze_table_present(
+    sqlite3 *db,
+    const char *label,
+    const char *name
+) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(
+        db,
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        -1, &stmt, NULL
+    );
+    int present;
+
+    if (rc != SQLITE_OK) {
+        failf("FAIL [%s/table-prepare]: rc=%d err=%s",
+              label, rc, sqlite3_errmsg(db));
+    }
+    sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC);
+    rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        failf("FAIL [%s/table-step]: rc=%d err=%s",
+              label, rc, sqlite3_errmsg(db));
+    }
+    present = sqlite3_column_int(stmt, 0) > 0;
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+    return present;
+}
+
+static void app_analyze_read_rows(
+    sqlite3 *db,
+    const char *label,
+    const char *sql,
+    int columns,
+    int *rows,
+    uint64_t *hash,
+    char *index_stat,
+    size_t index_stat_n
+) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+    int c;
+
+    if (rc != SQLITE_OK) {
+        failf("FAIL [%s/stats-prepare]: rc=%d err=%s",
+              label, rc, sqlite3_errmsg(db));
+    }
+    *rows = 0;
+    *hash = UINT64_C(14695981039346656037);
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        (*rows)++;
+        for (c = 0; c < columns; c++) {
+            *hash = app_analyze_hash_text(
+                *hash, (const char *)sqlite3_column_text(stmt, c)
+            );
+        }
+        if (index_stat) {
+            const char *idx = (const char *)sqlite3_column_text(stmt, 1);
+            const char *stat = (const char *)sqlite3_column_text(stmt, 2);
+            if (idx && stat && strcmp(idx, APP_ANALYZE_INDEX) == 0) {
+                snprintf(index_stat, index_stat_n, "%s", stat);
+            }
+        }
+    }
+    if (rc != SQLITE_DONE) {
+        failf("FAIL [%s/stats-step]: rc=%d err=%s",
+              label, rc, sqlite3_errmsg(db));
+    }
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+}
+
+static app_analyze_stats app_analyze_read_stats(sqlite3 *db, const char *label) {
+    app_analyze_stats stats;
+
+    memset(&stats, 0, sizeof(stats));
+    stats.stat1_present = app_analyze_table_present(db, label, "sqlite_stat1");
+    stats.stat4_present = app_analyze_table_present(db, label, "sqlite_stat4");
+    if (stats.stat1_present) {
+        app_analyze_read_rows(
+            db, label,
+            "SELECT tbl, coalesce(idx,''), stat FROM sqlite_stat1 "
+            "ORDER BY 1, 2, 3",
+            3, &stats.stat1_rows, &stats.stat1_hash,
+            stats.index_stat, sizeof(stats.index_stat)
+        );
+    }
+    if (stats.stat4_present) {
+        app_analyze_read_rows(
+            db, label,
+            "SELECT tbl, coalesce(idx,''), neq, nlt, ndlt, hex(sample) "
+            "FROM sqlite_stat4 ORDER BY 1, 2, 6, 3, 4, 5",
+            6, &stats.stat4_rows, &stats.stat4_hash, NULL, 0
+        );
+    }
+    return stats;
+}
+
+/*
+ * The application sends a bare lowercase analyze, as PMS does. After step,
+ * the stat tables are checked against the build and the environment: native
+ * refreshes them, the Plex rewrite keeps them, and a failed candidate falls
+ * back to native and populates both.
+ */
+static int rsh_custom_adapter_app_analyze_stats(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    const app_analyze_stats_case *test_case =
+        (const app_analyze_stats_case *)immutable_data;
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    int rewritten = test_case->expect == APP_ANALYZE_REWRITE_ON_PLEX &&
+                    sqlite3_compileoption_used("ENABLE_ICU") != 0;
+    const char *want_sql = rewritten
+        ? APP_ANALYZE_REWRITTEN_SQL : test_case->sql;
+    app_analyze_stats before;
+    app_analyze_stats after;
+    sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
+    char label[192];
+    int rc;
+
+    app_analyze_label(label, sizeof(label), context->run_name, "stats-before");
+    before = app_analyze_read_stats(db, label);
+    require_int(label, before.stat1_present, test_case->stat1_before);
+    require_int(label, before.stat4_present, test_case->stat4_before);
+    if (test_case->stat1_before && test_case->stat4_before) {
+        require_str_eq(label, before.index_stat, APP_ANALYZE_STALE_STAT);
+        if (before.stat1_rows == 0 || before.stat4_rows == 0) {
+            failf("FAIL [%s]: stale fixture holds no stat rows", label);
+        }
+    }
+
+    app_analyze_label(label, sizeof(label), context->run_name, "prepare");
+    rc = plex_suite_spec.prepare(
+        db, test_case->sql, -1, RSH_PREPARE_V2, &stmt, &tail
+    );
+    require_int(label, rc, SQLITE_OK);
+    app_analyze_label(label, sizeof(label), context->run_name, "sql");
+    require_str_eq(label, sqlite3_sql(stmt), want_sql);
+    app_analyze_label(label, sizeof(label), context->run_name, "tail");
+    if (tail != test_case->sql + strlen(test_case->sql)) {
+        failf("FAIL [%s]: tail_offset=%ld want=%ld", label,
+              (long)(tail - test_case->sql), (long)strlen(test_case->sql));
+    }
+    if (rewritten) {
+        app_analyze_label(label, sizeof(label), context->run_name, "shape");
+        require_int(label, sqlite3_column_count(stmt), 0);
+        require_int(label, sqlite3_bind_parameter_count(stmt), 0);
+    }
+    app_analyze_label(label, sizeof(label), context->run_name, "step");
+    require_int(label, sqlite3_step(stmt), SQLITE_DONE);
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+
+    app_analyze_label(label, sizeof(label), context->run_name, "stats-after");
+    after = app_analyze_read_stats(db, label);
+    if (test_case->expect == APP_ANALYZE_POPULATE) {
+        require_int(label, after.stat1_present, 1);
+        require_int(label, after.stat4_present, 1);
+        if (after.stat1_rows == 0 || after.stat4_rows == 0) {
+            failf("FAIL [%s]: stat1_rows=%d stat4_rows=%d want both nonzero",
+                  label, after.stat1_rows, after.stat4_rows);
+        }
+    } else if (rewritten) {
+        require_str_eq(label, after.index_stat, APP_ANALYZE_STALE_STAT);
+        require_int(label, after.stat1_rows, before.stat1_rows);
+        require_int(label, after.stat4_rows, before.stat4_rows);
+        if (after.stat1_hash != before.stat1_hash ||
+            after.stat4_hash != before.stat4_hash) {
+            failf("FAIL [%s]: rewritten statement changed the stat tables",
+                  label);
+        }
+    } else {
+        require_str_eq(label, after.index_stat, APP_ANALYZE_FRESH_STAT);
+        if (after.stat1_hash == before.stat1_hash ||
+            after.stat4_hash == before.stat4_hash) {
+            failf("FAIL [%s]: native statement left a stat table unchanged",
+                  label);
+        }
+    }
+    return SQLITE_OK;
+}
+
+#define AA_ROW(label_, sql_, rewrite_) \
+    {(label_), (sql_), sizeof(sql_) - 1u, (rewrite_), 0, -1}
+#define AA_ROW_TAIL(label_, sql_, rewrite_, tail_) \
+    {(label_), (sql_), sizeof(sql_) - 1u, (rewrite_), 0, (tail_)}
+#define AA_ROW_NUL(label_, sql_, rewrite_) \
+    {(label_), (sql_), sizeof(sql_) - 1u, (rewrite_), 1, -1}
+#define AA_WS_ROWS(name_, ws_) \
+    AA_ROW("ws-before-" name_, ws_ "ANALYZE", 1), \
+    AA_ROW("ws-after-" name_, "ANALYZE" ws_, 1), \
+    AA_ROW("ws-between-" name_, "ANALYZE" ws_ "main", 1), \
+    AA_ROW("ws-after-main-" name_, "ANALYZE main" ws_, 1)
+
+static const app_analyze_row app_analyze_rows[] = {
+    AA_ROW_TAIL("bare-upper", "ANALYZE", 1, 7),
+    AA_ROW("bare-lower", "analyze", 1),
+    AA_ROW("bare-mixed", "AnAlYzE", 1),
+    AA_ROW("main-upper", "ANALYZE main", 1),
+    AA_ROW("main-lower", "analyze main", 1),
+    AA_ROW("main-capitalised", "ANALYZE Main", 1),
+    AA_ROW("main-upper-case", "ANALYZE MAIN", 1),
+    AA_ROW("two-spaces-before-main", "ANALYZE  main", 1),
+    AA_WS_ROWS("space", " "),
+    AA_WS_ROWS("tab", "\t"),
+    AA_WS_ROWS("newline", "\n"),
+    AA_WS_ROWS("formfeed", "\f"),
+    AA_WS_ROWS("return", "\r"),
+    AA_ROW_TAIL("trailing-spaces", "ANALYZE   ", 1, 10),
+    AA_ROW("all-whitespace-bytes",
+           " \t\n\f\rANALYZE \t\n\f\rmain \t\n\f\r", 1),
+    AA_ROW("semicolon", "ANALYZE;", 1),
+    AA_ROW("semicolon-after-space", "ANALYZE ;", 1),
+    AA_ROW("semicolon-then-space", "ANALYZE; ", 1),
+    AA_ROW("semicolon-then-whitespace", "ANALYZE;  \t\n\f\r", 1),
+    AA_ROW("main-semicolon", "ANALYZE main;", 1),
+    AA_ROW_TAIL("main-semicolon-whitespace", "  analyze main ; \t\n", 1, 16),
+    AA_ROW("semicolon-then-select", "ANALYZE; SELECT 1", 0),
+    AA_ROW("semicolon-then-select-tight", "ANALYZE;SELECT 1", 0),
+    AA_ROW("main-semicolon-then-select", "ANALYZE main; SELECT 1", 0),
+    AA_ROW("double-semicolon", "ANALYZE;;", 0),
+    AA_ROW("spaced-double-semicolon", "ANALYZE ; ;", 0),
+    AA_ROW("line-comment", "ANALYZE -- note", 0),
+    AA_ROW("line-comment-newline", "ANALYZE -- note\n", 0),
+    AA_ROW("block-comment-after", "ANALYZE /* note */", 0),
+    AA_ROW("block-comment-before", "/* note */ANALYZE", 0),
+    AA_ROW("block-comment-between", "ANALYZE /* note */ main", 0),
+    AA_ROW("main-line-comment", "ANALYZE main -- note", 0),
+    AA_ROW("quoted-main", "ANALYZE \"main\"", 0),
+    AA_ROW("bracketed-main", "ANALYZE [main]", 0),
+    AA_ROW("backticked-main", "ANALYZE `main`", 0),
+    AA_ROW("string-main", "ANALYZE 'main'", 0),
+    AA_ROW("target-sqlite-master", "ANALYZE sqlite_master", 0),
+    AA_ROW("target-index", "ANALYZE index_metadata_items_on_guid", 0),
+    AA_ROW("target-table", "ANALYZE metadata_items", 0),
+    AA_ROW("target-main-table", "ANALYZE main.metadata_items", 0),
+    AA_ROW("target-main-stat4", "ANALYZE main.sqlite_stat4", 0),
+    AA_ROW("explain", "EXPLAIN ANALYZE", 0),
+    AA_ROW("explain-query-plan", "EXPLAIN QUERY PLAN ANALYZE", 0),
+    AA_ROW("vertical-tab-after", "ANALYZE\v", 0),
+    AA_ROW("vertical-tab-before", "\vANALYZE", 0),
+    AA_ROW("vertical-tab-between", "ANALYZE\vmain", 0),
+    AA_ROW("no-space-before-main", "ANALYZEmain", 0),
+    AA_ROW("longer-keyword", "ANALYZEX", 0),
+    AA_ROW("shorter-keyword", "ANALYZ", 0),
+    AA_ROW_NUL("nul-after-keyword", "ANALYZE\0 x", 0),
+    AA_ROW_NUL("nul-before-keyword", "\0ANALYZE", 0),
+    AA_ROW_NUL("nul-after-main", "ANALYZE main\0 x", 0)
+};
+
+#undef AA_WS_ROWS
+#undef AA_ROW_NUL
+#undef AA_ROW_TAIL
+#undef AA_ROW
+
+static void app_analyze_check_row(
+    sqlite3 *vendor,
+    sqlite3 *candidate,
+    const char *run,
+    const app_analyze_row *row,
+    rsh_prepare_kind kind,
+    int nbyte,
+    int plex_rewrites
+) {
+    sqlite3_stmt *vendor_stmt = NULL;
+    sqlite3_stmt *candidate_stmt = NULL;
+    const char *vendor_tail = NULL;
+    const char *candidate_tail = NULL;
+    char part[160];
+    char label[256];
+    int vendor_rc;
+    int candidate_rc;
+
+    snprintf(part, sizeof(part), "grammar/%s/entry=%d/nbyte=%d",
+             row->label, (int)kind, nbyte);
+    app_analyze_label(label, sizeof(label), run, part);
+    vendor_rc = plex_suite_spec.prepare(
+        vendor, row->sql, nbyte, kind, &vendor_stmt, &vendor_tail
+    );
+    candidate_rc = plex_suite_spec.prepare(
+        candidate, row->sql, nbyte, kind, &candidate_stmt, &candidate_tail
+    );
+    require_int(label, candidate_rc, vendor_rc);
+    if (vendor_rc != SQLITE_OK) {
+        if (vendor_stmt || candidate_stmt) {
+            failf("FAIL [%s]: statement returned with rc=%d", label, vendor_rc);
+        }
+        return;
+    }
+    if (candidate_tail - row->sql != vendor_tail - row->sql) {
+        failf("FAIL [%s]: tail_offset=%ld native=%ld", label,
+              (long)(candidate_tail - row->sql),
+              (long)(vendor_tail - row->sql));
+    }
+    if (!vendor_stmt || !candidate_stmt) {
+        /* A leading NUL ends the input: native returns no statement. */
+        if (vendor_stmt != candidate_stmt) {
+            failf("FAIL [%s]: statement presence differs from native", label);
+        }
+        return;
+    }
+    if (row->tail >= 0 && vendor_tail - row->sql != (long)row->tail) {
+        failf("FAIL [%s]: native tail_offset=%ld want=%d", label,
+              (long)(vendor_tail - row->sql), row->tail);
+    }
+    if (row->rewrite && plex_rewrites) {
+        require_str_eq(label, sqlite3_sql(candidate_stmt),
+                       APP_ANALYZE_REWRITTEN_SQL);
+        require_int(label, sqlite3_column_count(candidate_stmt), 0);
+        require_int(label, sqlite3_bind_parameter_count(candidate_stmt), 0);
+    } else {
+        require_str_eq(label, sqlite3_sql(candidate_stmt),
+                       sqlite3_sql(vendor_stmt));
+    }
+    require_int(label, sqlite3_finalize(vendor_stmt), SQLITE_OK);
+    require_int(label, sqlite3_finalize(candidate_stmt), SQLITE_OK);
+}
+
+static int rsh_custom_adapter_app_analyze_grammar(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *vendor = rsh_context_db(context, "vendor");
+    sqlite3 *candidate = rsh_context_db(context, "candidate");
+    int plex_rewrites = sqlite3_compileoption_used("ENABLE_ICU") != 0;
+    size_t i;
+    int kind;
+    int mode;
+
+    (void)immutable_data;
+    for (i = 0; i < sizeof(app_analyze_rows) / sizeof(app_analyze_rows[0]); i++) {
+        const app_analyze_row *row = &app_analyze_rows[i];
+        for (kind = RSH_PREPARE_LEGACY; kind <= RSH_PREPARE_V3; kind++) {
+            for (mode = 0; mode < 3; mode++) {
+                int nbyte = mode == 0 ? -1
+                    : mode == 1 ? (int)row->len : (int)row->len + 1;
+                if (mode == 0 && row->has_nul) continue;
+                app_analyze_check_row(
+                    vendor, candidate, context->run_name, row,
+                    (rsh_prepare_kind)kind, nbyte, plex_rewrites
+                );
+            }
+        }
+    }
+    return SQLITE_OK;
+}
+
+/*
+ * With SQLITE_LIMIT_SQL_LENGTH at 128, native prepare rejects a 263-byte
+ * whitespace-padded bare ANALYZE with SQLITE_TOOBIG. The wrapper must match
+ * it, while the 7-byte form is rewritten on the Plex build.
+ */
+static int rsh_custom_adapter_app_analyze_length_guard(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *vendor = rsh_context_db(context, "vendor");
+    sqlite3 *candidate = rsh_context_db(context, "candidate");
+    int plex_rewrites = sqlite3_compileoption_used("ENABLE_ICU") != 0;
+    char padded[264];
+    int old_vendor;
+    int old_candidate;
+    char label[192];
+    int mode;
+
+    (void)immutable_data;
+    memset(padded, ' ', sizeof(padded));
+    memcpy(padded, "ANALYZE", 7);
+    padded[263] = '\0';
+    old_vendor = sqlite3_limit(vendor, SQLITE_LIMIT_SQL_LENGTH, 128);
+    old_candidate = sqlite3_limit(candidate, SQLITE_LIMIT_SQL_LENGTH, 128);
+    for (mode = 0; mode < 3; mode++) {
+        int nbyte = mode == 0 ? -1 : mode == 1 ? 263 : 264;
+        sqlite3_stmt *vendor_stmt = NULL;
+        sqlite3_stmt *candidate_stmt = NULL;
+        int vendor_rc = sqlite3_prepare_v2(
+            vendor, padded, nbyte, &vendor_stmt, NULL
+        );
+        int candidate_rc = sqlite3_prepare_v2(
+            candidate, padded, nbyte, &candidate_stmt, NULL
+        );
+
+        snprintf(label, sizeof(label), "%s/length-guard/padded/nbyte=%d",
+                 context->run_name, nbyte);
+        require_int(label, candidate_rc, vendor_rc);
+        if (mode < 2) {
+            require_int(label, vendor_rc, SQLITE_TOOBIG);
+        }
+        if (vendor_rc == SQLITE_OK) {
+            require_str_eq(label, sqlite3_sql(candidate_stmt),
+                           sqlite3_sql(vendor_stmt));
+            require_int(label, sqlite3_finalize(vendor_stmt), SQLITE_OK);
+            require_int(label, sqlite3_finalize(candidate_stmt), SQLITE_OK);
+        } else if (vendor_stmt || candidate_stmt) {
+            failf("FAIL [%s]: statement returned with rc=%d", label, vendor_rc);
+        }
+    }
+    {
+        sqlite3_stmt *stmt = NULL;
+        int rc = sqlite3_prepare_v2(candidate, "ANALYZE", -1, &stmt, NULL);
+
+        snprintf(label, sizeof(label), "%s/length-guard/short", context->run_name);
+        require_int(label, rc, SQLITE_OK);
+        require_str_eq(label, sqlite3_sql(stmt),
+                       plex_rewrites ? APP_ANALYZE_REWRITTEN_SQL : "ANALYZE");
+        require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+    }
+    sqlite3_limit(vendor, SQLITE_LIMIT_SQL_LENGTH, old_vendor);
+    sqlite3_limit(candidate, SQLITE_LIMIT_SQL_LENGTH, old_candidate);
+    return SQLITE_OK;
+}
+
+/*
+ * Prepare-time rule: a database attached when bare ANALYZE is prepared keeps
+ * it native, because the candidate would skip the attached database. ANALYZE
+ * main names its schema, so it stays eligible. The fixture attaches in its
+ * setup profile.
+ */
+static int rsh_custom_adapter_app_analyze_attached(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    int plex_rewrites = sqlite3_compileoption_used("ENABLE_ICU") != 0;
+    static const char *const bare[] = {"ANALYZE", "analyze"};
+    sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
+    const char *attached_name = sqlite3_db_name(db, 2);
+    char label[192];
+    size_t i;
+
+    (void)immutable_data;
+    app_analyze_label(label, sizeof(label), context->run_name, "attached-name");
+    require_str_eq(label, attached_name, "aux");
+    for (i = 0; i < sizeof(bare) / sizeof(bare[0]); i++) {
+        snprintf(label, sizeof(label), "%s/attached/bare/%s",
+                 context->run_name, bare[i]);
+        require_int(label,
+                    plex_suite_spec.prepare(
+                        db, bare[i], -1, RSH_PREPARE_V2, &stmt, &tail),
+                    SQLITE_OK);
+        require_str_eq(label, sqlite3_sql(stmt), bare[i]);
+        if (tail != bare[i] + strlen(bare[i])) {
+            failf("FAIL [%s]: tail_offset=%ld want=%ld", label,
+                  (long)(tail - bare[i]), (long)strlen(bare[i]));
+        }
+        require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+        stmt = NULL;
+    }
+    app_analyze_label(label, sizeof(label), context->run_name, "attached/main");
+    require_int(label,
+                plex_suite_spec.prepare(
+                    db, "ANALYZE main", -1, RSH_PREPARE_V2, &stmt, &tail),
+                SQLITE_OK);
+    require_str_eq(label, sqlite3_sql(stmt),
+                   plex_rewrites ? APP_ANALYZE_REWRITTEN_SQL : "ANALYZE main");
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+    return SQLITE_OK;
+}
+
+static int rsh_custom_adapter_app_analyze_shadow_log_assert(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const char *const mode =
+        "event=rewrite_shadowed target=plex mode=analyze+stats_reload";
+    const char *log_text = context->captured_stderr;
+    char *source_field = make_shadow_log_sql_field("source_sql=", "analyze");
+    char *candidate_field = make_shadow_log_sql_field(
+        " sql=", APP_ANALYZE_REWRITTEN_SQL
+    );
+    char label[192];
+
+    (void)immutable_data;
+    app_analyze_label(label, sizeof(label), context->run_name, "shadow-record");
+    require_occurrences(label, log_text, mode, 1);
+    require_same_line(label, log_text, mode, source_field);
+    require_same_line(label, log_text, mode, candidate_field);
+    require_same_line(label, log_text, mode, "sample=first");
+    app_analyze_label(label, sizeof(label), context->run_name, "no-applied");
+    require_absent(label, log_text, "event=rewrite_applied");
+    free(source_field);
+    free(candidate_field);
     return SQLITE_OK;
 }
 
@@ -4103,6 +4788,212 @@ static const rsh_phase_spec plex_ondeck_threshold_phases[] = {
 #undef PLEX_SQL_CASE
 #undef PLEX_PREPARE_V2
 
+static const rsh_db_spec plex_app_analyze_stale_db[] = {
+    {
+        .role = "candidate",
+        .relative_path = "com.plexapp.plugins.library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = PLEX_PROFILE_STALE_STATS
+    }
+};
+
+static const rsh_db_spec plex_app_analyze_vendor_stale_dbs[] = {
+    {
+        .role = "vendor",
+        .relative_path = "not-target.db",
+        .kind = RSH_DB_VENDOR,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = PLEX_PROFILE_STALE_STATS
+    },
+    {
+        .role = "candidate",
+        .relative_path = "com.plexapp.plugins.library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = PLEX_PROFILE_STALE_STATS
+    }
+};
+
+static const rsh_db_spec plex_app_analyze_stat1_only_db[] = {
+    {
+        .role = "candidate",
+        .relative_path = "com.plexapp.plugins.library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = PLEX_PROFILE_STAT1_ONLY
+    }
+};
+
+static const rsh_db_spec plex_app_analyze_attached_db[] = {
+    {
+        .role = "candidate",
+        .relative_path = "com.plexapp.plugins.library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = PLEX_PROFILE_STALE_STATS_ATTACHED
+    }
+};
+
+static const app_analyze_stats_case plex_app_analyze_refresh_case = {
+    "analyze", APP_ANALYZE_REFRESH, 1, 1
+};
+static const app_analyze_stats_case plex_app_analyze_rewrite_case = {
+    "analyze", APP_ANALYZE_REWRITE_ON_PLEX, 1, 1
+};
+static const app_analyze_stats_case plex_app_analyze_fresh_case = {
+    "analyze", APP_ANALYZE_POPULATE, 0, 0
+};
+static const app_analyze_stats_case plex_app_analyze_stat1_only_case = {
+    "analyze", APP_ANALYZE_POPULATE, 1, 0
+};
+
+static const rsh_case_spec plex_app_analyze_refresh_cases[] = {
+    {
+        .label = "app-analyze-refresh",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_stats,
+            .immutable_data = &plex_app_analyze_refresh_case
+        }
+    }
+};
+static const rsh_case_spec plex_app_analyze_rewrite_cases[] = {
+    {
+        .label = "app-analyze-rewrite",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_stats,
+            .immutable_data = &plex_app_analyze_rewrite_case
+        }
+    }
+};
+static const rsh_case_spec plex_app_analyze_fresh_cases[] = {
+    {
+        .label = "app-analyze-fresh-fallback",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_stats,
+            .immutable_data = &plex_app_analyze_fresh_case
+        }
+    }
+};
+static const rsh_case_spec plex_app_analyze_stat1_only_cases[] = {
+    {
+        .label = "app-analyze-stat1-only-fallback",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_stats,
+            .immutable_data = &plex_app_analyze_stat1_only_case
+        }
+    }
+};
+static const rsh_case_spec plex_app_analyze_grammar_cases[] = {
+    {
+        .label = "app-analyze-grammar-rows",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_grammar,
+        }
+    },
+    {
+        .label = "app-analyze-length-guard",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_length_guard,
+        }
+    }
+};
+static const rsh_case_spec plex_app_analyze_attached_cases[] = {
+    {
+        .label = "app-analyze-attached-prepare",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_app_analyze_attached,
+        }
+    }
+};
+static const rsh_case_spec plex_app_analyze_shadow_post_close_cases[] = {
+    {
+        .label = "app-analyze-shadow-log-record",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_PLEX_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_LOG_CAPTURE,
+            .assert_custom = rsh_custom_adapter_app_analyze_shadow_log_assert,
+        }
+    }
+};
+
+static const rsh_phase_spec plex_app_analyze_refresh_phases[] = {
+    {
+        "app-analyze-refresh", plex_app_analyze_stale_db,
+        sizeof(plex_app_analyze_stale_db) / sizeof(plex_app_analyze_stale_db[0]),
+        plex_app_analyze_refresh_cases,
+        sizeof(plex_app_analyze_refresh_cases) /
+            sizeof(plex_app_analyze_refresh_cases[0])
+    }
+};
+static const rsh_phase_spec plex_app_analyze_rewrite_phases[] = {
+    {
+        "app-analyze-rewrite", plex_app_analyze_stale_db,
+        sizeof(plex_app_analyze_stale_db) / sizeof(plex_app_analyze_stale_db[0]),
+        plex_app_analyze_rewrite_cases,
+        sizeof(plex_app_analyze_rewrite_cases) /
+            sizeof(plex_app_analyze_rewrite_cases[0])
+    }
+};
+static const rsh_phase_spec plex_app_analyze_fallback_phases[] = {
+    {
+        "app-analyze-fresh", plex_candidate_db, 1,
+        plex_app_analyze_fresh_cases,
+        sizeof(plex_app_analyze_fresh_cases) /
+            sizeof(plex_app_analyze_fresh_cases[0])
+    },
+    {
+        "app-analyze-stat1-only", plex_app_analyze_stat1_only_db,
+        sizeof(plex_app_analyze_stat1_only_db) /
+            sizeof(plex_app_analyze_stat1_only_db[0]),
+        plex_app_analyze_stat1_only_cases,
+        sizeof(plex_app_analyze_stat1_only_cases) /
+            sizeof(plex_app_analyze_stat1_only_cases[0])
+    }
+};
+static const rsh_phase_spec plex_app_analyze_grammar_phases[] = {
+    {
+        "app-analyze-grammar", plex_app_analyze_vendor_stale_dbs,
+        sizeof(plex_app_analyze_vendor_stale_dbs) /
+            sizeof(plex_app_analyze_vendor_stale_dbs[0]),
+        plex_app_analyze_grammar_cases,
+        sizeof(plex_app_analyze_grammar_cases) /
+            sizeof(plex_app_analyze_grammar_cases[0])
+    }
+};
+static const rsh_phase_spec plex_app_analyze_attached_phases[] = {
+    {
+        "app-analyze-attached", plex_app_analyze_attached_db,
+        sizeof(plex_app_analyze_attached_db) /
+            sizeof(plex_app_analyze_attached_db[0]),
+        plex_app_analyze_attached_cases,
+        sizeof(plex_app_analyze_attached_cases) /
+            sizeof(plex_app_analyze_attached_cases[0])
+    }
+};
+
 static const rsh_env_assignment plex_negative_control_env[] = {
     {
         .name = "SQLITE3_DISABLE_AUTOPRAGMA",
@@ -4142,6 +5033,10 @@ static const rsh_env_assignment plex_negative_control_env[] = {
     },
     {
         .name = "SQLITE3_DISABLE_PLEX_ONDECK_REWRITE",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
+        .name = "SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE",
         .value = {.state = RSH_ENV_UNSET}
     },
     {
@@ -4505,7 +5400,43 @@ static const rsh_run_spec plex_runs[] = {
                        sizeof(plex_matcher_miss_control_phases[0]),
         .abort_expectation = &plex_matcher_miss_abort_expectation,
         .runtime_predicate = rsh_icu_available
-    }
+    },
+    NATIVE_EXEC_LOG_RUN(
+        "app-analyze-shadow-log", plex_app_analyze_shadow_env,
+        plex_app_analyze_refresh_phases,
+        plex_app_analyze_shadow_post_close_cases
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-grammar", plex_app_analyze_enabled_env,
+        plex_app_analyze_grammar_phases,
+        "expect_rewrite=1", "expect_rewrite=0", rsh_icu_available
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-env-unset", plex_app_analyze_unset_env,
+        plex_app_analyze_refresh_phases, "expect_rewrite=0", NULL, NULL
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-env-one-disabled", plex_app_analyze_one_env,
+        plex_app_analyze_refresh_phases, "expect_rewrite=0", NULL, NULL
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-env-garbage-disabled", plex_app_analyze_garbage_env,
+        plex_app_analyze_refresh_phases, "expect_rewrite=0", NULL, NULL
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-env-zero-enabled", plex_app_analyze_enabled_env,
+        plex_app_analyze_rewrite_phases,
+        "expect_rewrite=1", "expect_rewrite=0", rsh_icu_available
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-fallback", plex_app_analyze_enabled_env,
+        plex_app_analyze_fallback_phases, "expect_rewrite=0", NULL, NULL
+    ),
+    NATIVE_EXPECT_RUN(
+        "app-analyze-attached", plex_app_analyze_enabled_env,
+        plex_app_analyze_attached_phases,
+        "expect_rewrite=1", "expect_rewrite=0", rsh_icu_available
+    )
 };
 
 #undef NATIVE_EXEC_LOG_RUN

@@ -582,9 +582,13 @@ run_support_smoke() {
     require_grep 'mod=emby phase=04-config event=missing-config' "$run1_logs" "FATAL: run 1 missing Emby initial missing-config marker"
     assert_runtime_load "$run1_logs" "run 1" "$MATRIX_MOD" "$SQLITE_VERSION_DOTTED"
   fi
-  if [ "$support_status" = "shadow_eligible" ]; then
+  if [ "$support_status" = "shadow_eligible" ] && [ "$MATRIX_MOD" = "plex" ]; then
     run_shadow_candidate "${tmpdir}/smoke-${server_tag}-run1-candidate.log" "run 1"
     run_shadow_off_control "${tmpdir}/smoke-${server_tag}-shadow-off-control.log"
+    printf '%s\t%s\n' "$server_id" shadow_install >>"$observed_coverage"
+  elif [ "$support_status" = "shadow_eligible" ]; then
+    # Emby has no SQL client that loads its library, so there is no candidate query and no shadow-off control; the run's own log slice proves shadow mode.
+    assert_emby_shadow_run "$run1_logs" "run 1"
     printf '%s\t%s\n' "$server_id" shadow_install >>"$observed_coverage"
   else
     printf '%s\t%s\n' "$server_id" normal_install >>"$observed_coverage"
@@ -613,8 +617,11 @@ run_support_smoke() {
     done
     assert_runtime_load "$run2_logs" "run 2" "$MATRIX_MOD" "$SQLITE_VERSION_DOTTED"
   fi
-  if [ "$support_status" = "shadow_eligible" ]; then
+  if [ "$support_status" = "shadow_eligible" ] && [ "$MATRIX_MOD" = "plex" ]; then
     run_shadow_candidate "${tmpdir}/smoke-${server_tag}-run2-candidate.log" "run 2"
+    printf '%s\t%s\n' "$server_id" shadow_restart_1 >>"$observed_coverage"
+  elif [ "$support_status" = "shadow_eligible" ]; then
+    assert_emby_shadow_run "$run2_logs" "run 2"
     printf '%s\t%s\n' "$server_id" shadow_restart_1 >>"$observed_coverage"
   else
     printf '%s\t%s\n' "$server_id" normal_restart_1 >>"$observed_coverage"
@@ -641,8 +648,11 @@ run_support_smoke() {
     assert_emby_run3_idempotent "$run3_logs"
     assert_runtime_load "$run3_logs" "run 3" "$MATRIX_MOD" "$SQLITE_VERSION_DOTTED"
   fi
-  if [ "$support_status" = "shadow_eligible" ]; then
+  if [ "$support_status" = "shadow_eligible" ] && [ "$MATRIX_MOD" = "plex" ]; then
     run_shadow_candidate "${tmpdir}/smoke-${server_tag}-run3-candidate.log" "run 3"
+    printf '%s\t%s\n' "$server_id" shadow_restart_2 >>"$observed_coverage"
+  elif [ "$support_status" = "shadow_eligible" ]; then
+    assert_emby_shadow_run "$run3_logs" "run 3"
     printf '%s\t%s\n' "$server_id" shadow_restart_2 >>"$observed_coverage"
   else
     printf '%s\t%s\n' "$server_id" normal_restart_2 >>"$observed_coverage"
