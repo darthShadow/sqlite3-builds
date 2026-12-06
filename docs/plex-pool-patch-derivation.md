@@ -45,7 +45,7 @@ support window.
 | `plex-1.43.1` | `ghcr.io/linuxserver/plex:1.43.1` | `icu69` | `supported` |
 | `plex-1.43.2` | `ghcr.io/linuxserver/plex:1.43.2` | `icu69` | `supported` |
 | `plex-1.43.4` | `ghcr.io/linuxserver/plex:1.43.4` | `icu69` | `shadow_eligible` |
-| `plex-1.43.6` | `ghcr.io/linuxserver/plex:1.43.6` | `icu69` | `shadow_eligible` |
+| `plex-1.43.6` | `ghcr.io/linuxserver/plex:1.43.6` | `icu69` | `supported` |
 
 For each listed `server_id` and arch, the curated Plex detector trust-anchor
 SHAs live in `pins/runtime-baselines.tsv`. PMS has three exact runtime states:

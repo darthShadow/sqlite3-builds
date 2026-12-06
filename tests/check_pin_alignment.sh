@@ -621,8 +621,8 @@ check_emby_dashboard_latest_sql_contracts() {
     "$emby_contract_mixed_before_user" "$emby_contract_mixed_between" __NONE__)"
 
   emby_contract_hash_actual="$(sed -n '1p' "$emby_contract_fixture_dir/latest-movies-three-step-literal.sql" | tr -d '\n' | sha256sum | awk '{print $1}')"
-  [ "$emby_contract_hash_actual" = '343c1d9dbd42dbbefd57e474c3390f374ccf5d494ddaae545642598191e60d9a' ] || \
-    fail "movies Latest literal fixture payload SHA-256 drift: observed=$emby_contract_hash_actual expected=343c1d9dbd42dbbefd57e474c3390f374ccf5d494ddaae545642598191e60d9a"
+  [ "$emby_contract_hash_actual" = '69e7407d4d5244414e216485bcb7b477c0564de0444155341b9f6c72cc076fe8' ] || \
+    fail "movies Latest literal fixture payload SHA-256 drift: observed=$emby_contract_hash_actual expected=69e7407d4d5244414e216485bcb7b477c0564de0444155341b9f6c72cc076fe8"
 
   emby_require_fixture_bytes 'Episodes Latest literal' "$emby_contract_ep_literal" "$emby_contract_fixture_dir/latest-episodes-three-step-literal.sql"
   emby_require_fixture_bytes 'Episodes Latest bound' "$emby_contract_ep_bound" "$emby_contract_fixture_dir/latest-episodes-three-step-bound.sql"
@@ -634,8 +634,8 @@ check_emby_dashboard_latest_sql_contracts() {
   emby_require_fixture_bytes 'mixed Latest both-bound' "$emby_contract_mx_both_bound" "$emby_contract_fixture_dir/latest-mixed-three-step-both-bound.sql"
 
   for emby_contract_hash_row in \
-    'latest-episodes-three-step-literal.sql|12a0447ab14811d803d1749f9fd1e2d5601e04c34278a7a586f3ae3be14ccfad|Episodes' \
-    'latest-mixed-three-step-literal.sql|609a7d91f84e426a1c304502ba879b5ffb22f02abd7c179928866be900652c3a|mixed'
+    'latest-episodes-three-step-literal.sql|4de3aa4a053a3fb1bbf6c16b5b842fc461d1138657437a2ab13254edf48bdac8|Episodes' \
+    'latest-mixed-three-step-literal.sql|e97d2257a2d3c0f6943a70ed7393c7a48019273d4e46f32ef6325a1c6f90456c|mixed'
   do
     IFS='|' read -r emby_contract_hash_fixture emby_contract_hash_expected emby_contract_hash_family <<EOF
 $emby_contract_hash_row
@@ -1048,6 +1048,7 @@ source_id_wrapper_arg_count="$(grep -Fc -- '--build-arg SQLITE_SOURCE_ID="${SQLI
 assert_eq 'build/build_static_sqlite.sh SQLITE_SOURCE_ID build-arg count' '2' "$source_id_wrapper_arg_count"
 require_line build/Build.sh 'SQLITE_SOURCE_ID="${SQLITE_SOURCE_ID:-}"'
 require_line build/Build.sh '  rc = prepare(db, "SELECT sqlite_source_id()", -1, &stmt, NULL);'
+require_line build/Build.sh '  -DSQLITE_STAT4_SAMPLES=64 \'
 require_pattern build/Build.sh 'strcmp[(]actual_source_id, expected_source_id[)]' 'fresh-library source-id pin comparison'
 require_line docker-library/Dockerfile 'ARG SQLITE_SOURCE_ID'
 require_line docker-library/Dockerfile '    SQLITE_SOURCE_ID="$SQLITE_SOURCE_ID" \'
@@ -1111,7 +1112,9 @@ require_line src/rewrite_modes.h '    X(EMBY_RESUME_SIMPLE, "emby", "fanout+resu
 require_line src/rewrite_modes.h '    X(EMBY_SIMILAR, "emby", "fanout+similar", "emby_fts_rewrite", 0) \'
 require_line src/rewrite_modes.h '    X(EMBY_EPISODES_LATEST, "emby", "dashboard+episodes_latest", "emby_fts_rewrite", 1) \'
 require_line src/rewrite_modes.h '    X(EMBY_MOVIES_LATEST, "emby", "dashboard+movies_latest", "emby_fts_rewrite", 1) \'
-require_line src/rewrite_modes.h '    X(EMBY_MIXED_LATEST, "emby", "dashboard+mixed_latest", "emby_fts_rewrite", 1)'
+require_line src/rewrite_modes.h '    X(EMBY_MIXED_LATEST, "emby", "dashboard+mixed_latest", "emby_fts_rewrite", 1) \'
+require_line src/rewrite_modes.h '    X(EMBY_PERSON_LIST, "emby", "fanout+person_list", "emby_fts_rewrite", 0) \'
+require_line src/rewrite_modes.h '    X(EMBY_FTS_ALL_WORDS, "emby", "fts+all_words", "emby_fts_rewrite", 0)'
 require_line src/rewrite_modes.h 'typedef int32_t obs_rewrite_mode;'
 require_line src/rewrite_modes.h '    OBS_MODE_NONE = 0,'
 require_line src/rewrite_modes.h '    OBS_MODE_COUNT'
@@ -1129,7 +1132,7 @@ awk '
     if ($0 ~ /, 1\)( \\)?$/) eligible[suffix]++
   }
   END {
-    if (rows != 16) exit 1
+    if (rows != 18) exit 1
     for (suffix in suffix_seen) {
       if (suffix_seen[suffix] != 1) exit 1
       suffix_count++
@@ -1139,7 +1142,7 @@ awk '
       wire_count++
     }
     for (suffix in eligible) eligible_count++
-    if (suffix_count != 16 || wire_count != 16 || eligible_count != 5) exit 1
+    if (suffix_count != 18 || wire_count != 18 || eligible_count != 5) exit 1
     if (!eligible["PLEX_TAGGINGS"] || !eligible["PLEX_ONDECK"] ||
         !eligible["EMBY_EPISODES_LATEST"] ||
         !eligible["EMBY_MOVIES_LATEST"] ||
@@ -1160,7 +1163,7 @@ for emby_contract_arity in \
   'emby_projection_has_rejected_ident|2' \
   'emby_projection_column_count|3' \
   'emby_count_bytes|2' \
-  'emby_slow_rewrite_prepare|11'
+  'emby_slow_rewrite_prepare|13'
 do
   IFS='|' read -r emby_contract_function emby_contract_expected_arity <<EOF
 $emby_contract_arity
@@ -1209,11 +1212,11 @@ require_range_token_count src/emby_fts_rewrite.c \
   'Emby browse producer manifest'
 require_range_token_count src/emby_fts_rewrite.c \
   'static emby_match_result emby_match_people(' \
-  'static emby_match_result emby_match_links_search(' OBS_MODE_EMBY_PEOPLE 5 \
+  'static emby_match_result emby_match_links_search(' OBS_MODE_EMBY_PEOPLE 7 \
   'Emby people producer manifest'
 require_range_token_count src/emby_fts_rewrite.c \
   'static emby_match_result emby_match_links_search(' \
-  'static emby_match_result emby_match_resume_simple(' OBS_MODE_EMBY_LINKS_SEARCH 13 \
+  'static emby_match_result emby_match_resume_simple(' OBS_MODE_EMBY_LINKS_SEARCH 19 \
   'Emby links-search producer manifest'
 require_range_token_count src/emby_fts_rewrite.c \
   'static emby_match_result emby_match_resume_simple(' \
@@ -1280,12 +1283,25 @@ require_active_range_order src/emby_fts_rewrite.c \
 require_range_token_count src/emby_fts_rewrite.c \
   '__attribute__((visibility("hidden"))) int emby_fts_rewrite_prepare(' \
   __EOF__ OBS_MODE_EMBY_FTS 6 'Emby FTS producer and shadow logger manifest'
+require_range_token_count src/emby_fts_rewrite.c \
+  'static emby_match_result emby_match_person_list(' \
+  'static emby_match_result emby_try_fanout_matchers(' OBS_MODE_EMBY_PERSON_LIST 7 \
+  'Emby person-list producer manifest'
+require_range_token_count src/emby_fts_rewrite.c \
+  'static int emby_try_wrap_prepare(' \
+  'static int emby_slow_rewrite_prepare(' OBS_MODE_EMBY_FTS_ALL_WORDS 6 \
+  'Emby all-words wrap skip-reason manifest'
+require_range_token_count src/emby_fts_rewrite.c \
+  'static int emby_slow_rewrite_prepare(' \
+  'static int probe_existing_function(sqlite3 *db, int *exists) {' \
+  OBS_MODE_EMBY_FTS_ALL_WORDS 1 \
+  'Emby all-words wrap mode constant manifest'
 plex_mode_token_count="$(c_active_source src/plex_fts_rewrite.c | grep -Eo 'OBS_MODE_PLEX_[A-Z_]+' | wc -l | tr -d ' ')"
 emby_mode_token_count="$(c_active_source src/emby_fts_rewrite.c | grep -Eo 'OBS_MODE_EMBY_[A-Z_]+' | wc -l | tr -d ' ')"
 assert_eq 'Plex producer token total' 15 "$plex_mode_token_count"
-assert_eq 'Emby producer token total' 64 "$emby_mode_token_count"
+assert_eq 'Emby producer token total' 86 "$emby_mode_token_count"
 
-raw_mode_wire_ere='"(fts[+]tag_type|guid[+]like-null|taggings[+]membership|ondeck|analyze[+]stats_reload|fts[+]membership|fanout[+]browse|fanout[+]favorites|fanout[+]links_search|fanout[+]people|fanout[+]resume|fanout[+]resume_simple|fanout[+]similar|dashboard[+]episodes_latest|dashboard[+]movies_latest|dashboard[+]mixed_latest)"'
+raw_mode_wire_ere='"(fts[+]tag_type|guid[+]like-null|taggings[+]membership|ondeck|analyze[+]stats_reload|fts[+]membership|fanout[+]browse|fanout[+]favorites|fanout[+]links_search|fanout[+]people|fanout[+]resume|fanout[+]resume_simple|fanout[+]similar|dashboard[+]episodes_latest|dashboard[+]movies_latest|dashboard[+]mixed_latest|fanout[+]person_list|fts[+]all_words)"'
 for file in \
   src/auto_extension.c \
   src/emby_fts_rewrite.c \
@@ -1380,10 +1396,16 @@ require_nearby_line \
   '    const char *value = getenv("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE");' \
   '        (value && strcmp(value, "1") == 0) ? 0 : 1,' \
   'Emby fan-out rewrite literal-1 opt-out'
+require_nearby_line \
+  src/emby_fts_rewrite.c \
+  '    const char *value = getenv("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE");' \
+  '        (value && strcmp(value, "1") == 0) ? 0 : 1,' \
+  'Emby person-list rewrite literal-1 opt-out'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE` | kill-switch | Control the Plex GUID LIKE NULL-pattern guard rewrite. | GUID LIKE rewrite disabled. | opt-in | Literal `0` enables the rewrite. | Unset, literal `1`, and any other value disable the rewrite. | Plex-ICU only. | Cached once per process. Independent of FTS and `SQLITE3_DISABLE_AUTOPRAGMA`; build or verification failure prepares original SQL. |'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE` | kill-switch | Control the Plex app ANALYZE stats-reload rewrite. | App ANALYZE rewrite disabled. | opt-in | Literal `0` enables the rewrite of a bare `ANALYZE` or `ANALYZE main` on the Plex library DB to `ANALYZE main.sqlite_stat4`. | Unset, literal `1`, and any other value disable the rewrite. | Plex-ICU only. | Cached once per process. Independent of FTS and `SQLITE3_DISABLE_AUTOPRAGMA`. Fails open at prepare: a missing `sqlite_stat4` table or rewrite failure prepares the original SQL. Runtime optimize statements are never rewritten. Bare `ANALYZE` stays native when a database is attached at prepare. Enable only after the shadow census in `docs/architecture/rewrite-engine.md`. |'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE` | kill-switch | Control the Plex taggings-membership rewrite. | Taggings rewrite enabled in the Plex-ICU build. | opt-out | Literal `1` disables the rewrite. | Unset, literal `0`, and any other value enable the rewrite. | Plex-ICU only. | Cached once per process. Independent of FTS and `SQLITE3_DISABLE_AUTOPRAGMA`; missing taggings index or rewrite failure prepares original SQL. |'
 require_line docs/env-vars.md '| `SQLITE3_DISABLE_EMBY_FANOUT_REWRITE` | kill-switch | Control Emby fan-out rewrites: Browse-by-name, Favorites-first, the complex-resume ancestor-EXISTS splice and complex-resume watched/progress conjunct, resume-simple, Similar-items, People, Studios, Type-29, and links-search. | Fan-out rewrites enabled. | opt-out | Literal `1` disables the fan-out rewrites. | Unset, literal `0`, and any other value enable the fan-out rewrites. | Both variants; runtime-gated by target DB basename. | Cached once per process. Independent of FTS, dashboard, and `SQLITE3_DISABLE_AUTOPRAGMA`. |'
+require_line docs/env-vars.md '| `SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE` | kill-switch | Control the Emby person-list rewrite: the person-items list whose ancestor and linked-item membership arms become correlated EXISTS probes. | Person-list rewrite enabled. | opt-out | Literal `1` disables the rewrite. | Unset, literal `0`, and any other value enable the rewrite. | Both variants; runtime-gated by target DB basename. | Cached once per process. Independent of FTS, fan-out, dashboard, and `SQLITE3_DISABLE_AUTOPRAGMA`; mode is `fanout+person_list`. |'
 require_line CLAUDE.md '  `SQLITE3_DISABLE_PLEX_GUID_LIKE_REWRITE` (GUID LIKE NULL guard) enables on'
 require_line CLAUDE.md '  literal `0`; unset, literal `1`, and every other value disable. It fails open'
 require_line CLAUDE.md '  `SQLITE3_DISABLE_PLEX_APP_ANALYZE_REWRITE` (bare `ANALYZE` or `ANALYZE main`'
@@ -1393,6 +1415,10 @@ require_line CLAUDE.md '  `SQLITE3_DISABLE_PLEX_TAGGINGS_REWRITE=1` disables; un
 require_line CLAUDE.md '  value enable. Keep Emby fan-out rewrite'
 require_line CLAUDE.md '  (`SQLITE3_DISABLE_EMBY_FANOUT_REWRITE`) opt-out (default-on in the Emby build):'
 require_line CLAUDE.md '  literal `1` disables; unset, literal `0`, and every other value enable. Keep'
+require_line CLAUDE.md '  Keep the Emby person-list rewrite opt-out (default-on in the Emby build):'
+require_line CLAUDE.md '  literal SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE=1 disables; unset, literal 0,'
+require_line CLAUDE.md '  and every other value enable. It fails open and is independent of'
+require_line CLAUDE.md '  SQLITE3_DISABLE_AUTOPRAGMA and the other Emby knobs.'
 require_nearby_line \
   src/observability.c \
   '    const char *stmt_sampling = getenv("SQLITE3_DISABLE_STMT_TRACE_SAMPLING");' \
@@ -1765,7 +1791,7 @@ check_shadow_mode_contract() {
         ;;
     esac
   done < <(sed -nE 's/^[[:space:]]*X\(([^,]+),[[:space:]]*"([^"]+)",[[:space:]]*"([^"]+)",[[:space:]]*"([^"]+)",[[:space:]]*([01])\).*/\1|\2|\3|\4|\5/p' src/rewrite_modes.h)
-  assert_eq 'rewrite shadow catalogue row count' 16 "$catalogue_rows"
+  assert_eq 'rewrite shadow catalogue row count' 18 "$catalogue_rows"
   grep -Fq -- 'run_child("shadow-enabled-match",' \
     tests/plex_fts_rewrite_prepare_bench.c ||
     fail 'Plex shadow-enabled prepare benchmark missing'

@@ -39,7 +39,9 @@ enum direct_fault_mode {
     DIRECT_FAULT_LATEST_BIND_MISMATCH,
     DIRECT_FAULT_LATEST_NAMED_BIND_MISMATCH,
     DIRECT_FAULT_LATEST_COLUMN_MISMATCH,
-    DIRECT_FAULT_LATEST_INDEX_MISMATCH
+    DIRECT_FAULT_LATEST_INDEX_MISMATCH,
+    DIRECT_FAULT_WRAP_ERROR,
+    DIRECT_FAULT_WRAP_WRONG_TAIL
 };
 
 static const char *direct_original_sql;
@@ -115,6 +117,14 @@ __attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(
             if (pzTail) *pzTail = zSql;
             return SQLITE_ERROR;
         }
+        /* The wrap faults hit only text that carries the all-words scalar, so
+         * a family candidate built without it still prepares. */
+        if (direct_fault == DIRECT_FAULT_WRAP_ERROR &&
+            strstr(zSql, "dshadow_emby_fts_rewrite(") != NULL) {
+            *ppStmt = NULL;
+            if (pzTail) *pzTail = zSql;
+            return SQLITE_ERROR;
+        }
         if (direct_fault == DIRECT_FAULT_LATEST_BIND_MISMATCH) {
             prepare_sql = "SELECT ?";
             prepare_nbyte = -1;
@@ -171,6 +181,11 @@ __attribute__((visibility("hidden"))) int plex_fts_rewrite_prepare(
     }
     if (candidate && direct_fault == DIRECT_FAULT_CANDIDATE_WRONG_TAIL &&
         rc == SQLITE_OK && pzTail) {
+        *pzTail = zSql;
+    }
+    if (candidate && direct_fault == DIRECT_FAULT_WRAP_WRONG_TAIL &&
+        rc == SQLITE_OK && pzTail &&
+        strstr(zSql, "dshadow_emby_fts_rewrite(") != NULL) {
         *pzTail = zSql;
     }
     return rc;
@@ -279,6 +294,7 @@ int emby_fts_rewrite_test_scalar_calls(void);
 void emby_fts_rewrite_test_reset_scalar_calls(void);
 int emby_fts_rewrite_test_duplicate_anchor_guard(void);
 int emby_fts_rewrite_test_string_anchor_immunity(void);
+void emby_fts_rewrite_test_set_tokenizer_fault(int mode);
 #endif
 
 #define RW_FLAGS (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
@@ -751,6 +767,27 @@ static char *make_complex_resume_watched_progress_conjunct(const char *user_id) 
     );
 }
 
+/* True when the run's environment leaves the Emby FTS knob on (literal "1"
+ * disables it). */
+static int emby_fts_knob_on(void) {
+    const char *value = getenv("SQLITE3_DISABLE_EMBY_FTS_REWRITE");
+
+    return !(value != NULL && strcmp(value, "1") == 0);
+}
+
+/* A search statement's expected text carries the all-words wrapper on its one
+ * match parameter when the FTS knob is on, and the input bytes when it is
+ * off. */
+static char *wrap_match_site(const char *sql) {
+    if (!emby_fts_knob_on()) {
+        return xasprintf("%s", sql);
+    }
+    return replace_once(
+        sql, "fts_search9 match @SearchTerm",
+        "fts_search9 match dshadow_emby_fts_rewrite(@SearchTerm)"
+    );
+}
+
 static char *make_exists_people(const char *l1) {
     return xasprintf(
         "EXISTS (SELECT 1 FROM itemPeople2 JOIN AncestorIds2 ON AncestorIds2.itemid = itemPeople2.ItemId WHERE itemPeople2.PersonId = A.Id and AncestorIds2.AncestorId in (%s))",
@@ -927,6 +964,44 @@ static const char EMBY_EPISODES_LATEST_SEMANTIC_PROJECTION[] =
 static const char EMBY_MIXED_LATEST_PROJECTION[] =
     "A.type,A.Id,A.IndexNumber,A.Name,A.ParentIndexNumber,A.RunTimeTicks,A.ParentId,A.SeriesName,A.AlbumId,A.SeriesId,A.Images,A.SortIndexNumber,A.SortParentIndexNumber,A.IndexNumberEnd,UserDatas.IsFavorite,UserDatas.Played,UserDatas.PlaybackPositionTicks,UserDatas.AudioStreamIndex,UserDatas.SubtitleStreamIndex ";
 
+/* Emby 4.10.3 writes the played filter as
+ * "(UserDatas.Played=0 or UserDatas.Played is null)" and orders movies groups
+ * by MAX(A.DateCreated). The generators below build that text when the
+ * override is 1, or when it is -1 and EMBY_SMOKE_LATEST_DIALECT is "410"; the
+ * expected outputs follow the same choice. */
+static int emby_latest_dialect_override = -1;
+
+static int emby_latest_dialect_is_410(void) {
+    const char *env;
+
+    if (emby_latest_dialect_override >= 0) return emby_latest_dialect_override;
+    env = getenv("EMBY_SMOKE_LATEST_DIALECT");
+    return env != NULL && strcmp(env, "410") == 0;
+}
+
+static char *emby_latest_apply_dialect(char *sql) {
+    char *next;
+
+    if (!emby_latest_dialect_is_410()) return sql;
+    if (strstr(sql, "AND Coalesce(UserDatas.played, 0)=0 AND ")) {
+        next = replace_all(
+            sql, "AND Coalesce(UserDatas.played, 0)=0 AND ",
+            "AND (UserDatas.Played=0 or UserDatas.Played is null) AND "
+        );
+        free(sql);
+        sql = next;
+    }
+    if (strstr(sql, "where A.Type=5 ")) {
+        next = replace_once(
+            sql, "ORDER BY A.DateCreated DESC LIMIT",
+            "ORDER BY MAX(A.DateCreated) DESC LIMIT"
+        );
+        free(sql);
+        sql = next;
+    }
+    return sql;
+}
+
 static char *make_movies_latest_sql_form(
     int played_guard,
     const char *ancestor_ids,
@@ -935,7 +1010,7 @@ static char *make_movies_latest_sql_form(
     const char *user_id,
     const char *limit
 ) {
-    return xasprintf(
+    return emby_latest_apply_dialect(xasprintf(
         "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId%s%s%s )select "
         "%s"
         "from mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s "
@@ -943,7 +1018,7 @@ static char *make_movies_latest_sql_form(
         scalar_ancestor ? "=" : " in (", ancestor_ids, scalar_ancestor ? "" : ")",
         projection, user_id,
         played_guard ? "AND Coalesce(UserDatas.played, 0)=0 AND " : "AND ", limit
-    );
+    ));
 }
 
 static char *make_movies_latest_sql(int played_guard, const char *ancestor_ids,
@@ -1045,12 +1120,12 @@ static char *make_latest_sql_form(
     const char *user_id,
     const char *limit
 ) {
-    return xasprintf(
+    return emby_latest_apply_dialect(xasprintf(
         "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId%s%s%s )select %sfrom mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s "
         "where A.Type=8 AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT %s",
         scalar_ancestor ? "=" : " in (", ancestor_ids, scalar_ancestor ? "" : ")",
         projection, user_id, limit
-    );
+    ));
 }
 
 static char *make_latest_sql(const char *projection, const char *limit) {
@@ -1099,12 +1174,12 @@ static char *make_mixed_latest_sql_form(
     const char *user_id,
     const char *limit
 ) {
-    return xasprintf(
+    return emby_latest_apply_dialect(xasprintf(
         "with WithAncestors AS (SELECT itemid FROM AncestorIds2 WHERE AncestorId in (%s) )select %s"
         "from mediaitems A left join UserDatas on A.UserDataKeyId=UserDatas.UserDataKeyId And UserDatas.UserId=%s "
         "where A.Type in (8,5) AND Coalesce(UserDatas.played, 0)=0 AND A.Id in WithAncestors Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey) ORDER BY MAX(A.DateCreated) DESC LIMIT %s",
         ancestors, EMBY_MIXED_LATEST_PROJECTION, user_id, limit
-    );
+    ));
 }
 
 static char *make_mixed_latest_sql(const char *user_id, const char *limit) {
@@ -2349,12 +2424,12 @@ static unsigned int episodes_latest_fixture_group_bit(sqlite3_int64 id) {
 static int episodes_latest_row_is_eligible_max(sqlite3 *db, sqlite3_int64 id) {
     static const char sql[] =
         "SELECT EXISTS(SELECT 1 FROM MediaItems AS A WHERE A.Id=?1 AND A.Type=8 "
-        "AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId=303) "
+        "AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId=303 LIMIT 1) "
         "AND NOT EXISTS (SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId AND U.UserId=42 AND U.played<>0) "
         "AND NOT EXISTS (SELECT 1 FROM MediaItems AS B WHERE B.Type=8 "
         "AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) "
         "AND ((B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated>A.DateCreated) "
-        "AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId=303) "
+        "AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId=303 LIMIT 1) "
         "AND NOT EXISTS (SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=42 AND UB.played<>0)))";
     sqlite3_stmt *stmt = NULL;
     int value;
@@ -2530,6 +2605,44 @@ static int latest_eqp_sorter_scopes_valid(
     return movies ? last_term_count == 1 : last_term_count == 0;
 }
 
+#ifndef EMBY_FTS_REWRITE_DIRECT_TEST
+/* The ancestor probes X (walk) and XB (seek) run as correlated subqueries,
+ * not as joins: each SEARCH X or SEARCH XB node keyed on ItemId (the
+ * aggregate path's own X is keyed on AncestorId) sits directly under a
+ * CORRELATED SCALAR SUBQUERY node, and both probes occur. Only the production
+ * build's compile flags fix this plan, so the linked build alone checks it. */
+static int latest_eqp_probes_correlated(
+    const latest_eqp_node *nodes,
+    size_t count
+) {
+    static const char correlated[] = "CORRELATED SCALAR SUBQUERY";
+    int x_seen = 0;
+    int xb_seen = 0;
+    size_t i;
+
+    for (i = 0; i < count; i++) {
+        int is_x = strncmp(nodes[i].detail, "SEARCH X ", 9) == 0;
+        int is_xb = strncmp(nodes[i].detail, "SEARCH XB ", 10) == 0;
+        size_t p;
+        int parent_ok = 0;
+
+        if ((!is_x && !is_xb) || strstr(nodes[i].detail, "(ItemId=?") == NULL) {
+            continue;
+        }
+        for (p = 0; p < count; p++) {
+            if (nodes[p].id == nodes[i].parent &&
+                strncmp(nodes[p].detail, correlated, sizeof(correlated) - 1) == 0) {
+                parent_ok = 1;
+            }
+        }
+        if (!parent_ok) return 0;
+        if (is_x) x_seen = 1;
+        if (is_xb) xb_seen = 1;
+    }
+    return x_seen && xb_seen;
+}
+#endif
+
 static void require_latest_eqp_scope_canaries(void) {
     latest_eqp_node valid[] = {
         {1, 0, "CO-ROUTINE head2"},
@@ -2597,6 +2710,11 @@ static void require_latest_eqp(
     require_int(label, rc, SQLITE_DONE);
     require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
     require_contains(label, (const char *)details.bytes, "idxAncestorIds2_1");
+    require_absent(label, (const char *)details.bytes, "SEARCH X EXISTS");
+    require_absent(label, (const char *)details.bytes, "SEARCH XB EXISTS");
+#ifndef EMBY_FTS_REWRITE_DIRECT_TEST
+    require_int(label, latest_eqp_probes_correlated(nodes, node_count), 1);
+#endif
     require_contains(label, (const char *)details.bytes, date_index);
     require_contains(label, (const char *)details.bytes, group_index);
     require_contains(label, (const char *)details.bytes, "SCAN R");
@@ -2882,6 +3000,7 @@ static const char *const emby_controlled_env_gates[] = {
     "SQLITE3_DISABLE_EMBY_FTS_REWRITE",
     "SQLITE3_DISABLE_EMBY_FANOUT_REWRITE",
     "SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE",
+    "SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE",
     "SQLITE3_DISABLE_STMT_TRACE",
     "SQLITE3_DISABLE_REWRITE_APPLIED_SQL",
     "SQLITE3_DISABLE_SHADOW_MODE"
@@ -2894,7 +3013,9 @@ static const char *const emby_controlled_env_gates[] = {
 #define EMBY_ENV_SET(gate_name, gate_value) \
     {.name = (gate_name), \
      .value = {.state = RSH_ENV_VALUE, .value = (gate_value)}}
-#define EMBY_NATIVE_ENV_COMMON \
+/* Every controlled gate except SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE;
+ * the person-list knob rows set that one themselves. */
+#define EMBY_NATIVE_ENV_BASE \
     EMBY_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"), \
     EMBY_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"), \
     EMBY_ENV_SET("SQLITE3_DISABLE_OBSERVABILITY", "1"), \
@@ -2902,6 +3023,10 @@ static const char *const emby_controlled_env_gates[] = {
     EMBY_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"), \
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
     EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
+
+#define EMBY_NATIVE_ENV_COMMON \
+    EMBY_NATIVE_ENV_BASE, \
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE")
 
 static const rsh_env_assignment emby_fts_default_env[] = {
     EMBY_NATIVE_ENV_COMMON,
@@ -2912,6 +3037,16 @@ static const rsh_env_assignment emby_fts_default_env[] = {
 
 static const rsh_env_assignment emby_fts_zero_env[] = {
     EMBY_NATIVE_ENV_COMMON,
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "1")
+};
+
+/* FTS on; fan-out, dashboard, and person-list off: only the all-words wrap
+ * can change a statement. */
+static const rsh_env_assignment emby_all_words_only_env[] = {
+    EMBY_NATIVE_ENV_BASE,
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "1")
@@ -3001,10 +3136,61 @@ static const rsh_env_assignment emby_fixture_canary_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0")
 };
 
+/* Fan-out and dashboard on, FTS off: the all-words wrap is the only thing the
+ * FTS knob changes in the fixture-canary sources. */
+static const rsh_env_assignment emby_fixture_canary_fts_off_env[] = {
+    EMBY_NATIVE_ENV_COMMON,
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0")
+};
+
 static const rsh_env_assignment emby_latest_native_env[] = {
     EMBY_NATIVE_ENV_COMMON,
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0")
+};
+
+/* Same switches as emby_latest_native_env; the extra variable makes the Latest
+ * generators build Emby 4.10.3 text (emby_latest_dialect_is_410). */
+static const rsh_env_assignment emby_latest_410_env[] = {
+    EMBY_NATIVE_ENV_COMMON,
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_SET("EMBY_SMOKE_LATEST_DIALECT", "410")
+};
+
+/* Person-list knob rows: the FTS, fan-out, and dashboard knobs stay off so only
+ * the person-list family can rewrite. */
+#define EMBY_PERSON_LIST_ENV(value_assignment) \
+    EMBY_NATIVE_ENV_BASE, \
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"), \
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "1"), \
+    value_assignment
+
+static const rsh_env_assignment emby_person_list_default_env[] = {
+    EMBY_PERSON_LIST_ENV(EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"))
+};
+static const rsh_env_assignment emby_person_list_zero_env[] = {
+    EMBY_PERSON_LIST_ENV(EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE", "0"))
+};
+static const rsh_env_assignment emby_person_list_one_env[] = {
+    EMBY_PERSON_LIST_ENV(EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE", "1"))
+};
+static const rsh_env_assignment emby_person_list_garbage_env[] = {
+    EMBY_PERSON_LIST_ENV(EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE", "false"))
+};
+
+#undef EMBY_PERSON_LIST_ENV
+
+/* All three other knobs on: no other fan-out matcher may take a person list. */
+static const rsh_env_assignment emby_person_list_all_on_env[] = {
+    EMBY_NATIVE_ENV_COMMON,
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0")
 };
 
@@ -3016,6 +3202,7 @@ static const rsh_env_assignment emby_dashboard_matcher_negatives_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_STMT_TRACE"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
@@ -3029,6 +3216,7 @@ static const rsh_env_assignment emby_d8_index_definition_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
@@ -3042,6 +3230,39 @@ static const rsh_env_assignment emby_d8_observability_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
+};
+
+/* The observability switches with 4.10.3 Latest text (LINKED record rows). */
+static const rsh_env_assignment emby_d8_observability_410_env[] = {
+    EMBY_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_PLEX_FTS_REWRITE"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE"),
+    EMBY_ENV_SET("EMBY_SMOKE_LATEST_DIALECT", "410")
+};
+
+/* FTS and fan-out on, dashboard and person-list off, observability on: the
+ * applied records of the all-words wrap (LINKED record rows). */
+static const rsh_env_assignment emby_all_words_log_env[] = {
+    EMBY_ENV_SET("SQLITE3_DISABLE_AUTOPRAGMA", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_RUNTIME_OPTIMIZE", "1"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_OBSERVABILITY"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_PLEX_FTS_REWRITE"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "1"),
+    EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
@@ -3055,6 +3276,7 @@ static const rsh_env_assignment emby_shadow_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
     EMBY_ENV_SET("SQLITE3_DISABLE_SHADOW_MODE", "0")
@@ -3068,6 +3290,7 @@ static const rsh_env_assignment emby_shadow_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "0"), \
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "0"), \
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"), \
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"), \
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "1"), \
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"), \
     shadow_assignment
@@ -3097,12 +3320,14 @@ static const rsh_env_assignment emby_d8_master_disabled_env[] = {
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FTS_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_FANOUT_REWRITE", "1"),
     EMBY_ENV_SET("SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE", "0"),
+    EMBY_ENV_UNSET("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE"),
     EMBY_ENV_SET("SQLITE3_DISABLE_STMT_TRACE", "0"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_REWRITE_APPLIED_SQL"),
     EMBY_ENV_UNSET("SQLITE3_DISABLE_SHADOW_MODE")
 };
 
 #undef EMBY_NATIVE_ENV_COMMON
+#undef EMBY_NATIVE_ENV_BASE
 #undef EMBY_ENV_SET
 #undef EMBY_ENV_EMPTY
 #undef EMBY_ENV_UNSET
@@ -3878,6 +4103,27 @@ static const char emby_nonmatch_named_colon_rhs_sql[] =
 static const char emby_nonmatch_named_func_rhs_sql[] =
     EMBY_NONMATCH_SQL("$SearchTerm(extra)", EMBY_POSITIVE_ORIGINAL_MEMBERSHIP);
 
+/* Read-only boundary and wrap-only sources for the all-words wrap: an
+ * unscoped search, a CTE-led search, and two write statements that carry a
+ * bare match site. */
+#define EMBY_ALL_WORDS_SEARCH_TAIL \
+    " from mediaitems A join fts_search9 on A.Id=fts_search9.RowId" \
+    " and fts_search9 match @SearchTerm ORDER BY Rank ASC LIMIT 24"
+static const char emby_all_words_unscoped_sql[] =
+    "select A.Id,A.Name" EMBY_ALL_WORDS_SEARCH_TAIL;
+static const char emby_all_words_cte_led_sql[] =
+    "with Visible AS (SELECT Id FROM mediaitems WHERE Id>0) "
+    "select A.Id,A.Name from Visible V join mediaitems A on A.Id=V.Id"
+    " join fts_search9 on A.Id=fts_search9.RowId"
+    " and fts_search9 match @SearchTerm ORDER BY Rank ASC LIMIT 24";
+static const char emby_all_words_bound_delete_sql[] =
+    "delete from mediaitems where Id in (select RowId from fts_search9"
+    " where fts_search9 match @SearchTerm)";
+static const char emby_all_words_with_delete_sql[] =
+    "with Hits AS (select RowId from fts_search9"
+    " where fts_search9 match @SearchTerm)"
+    " delete from mediaitems where Id in Hits";
+
 #define EMBY_NONMATCH_ONES_1 "1,"
 #define EMBY_NONMATCH_ONES_2 \
     EMBY_NONMATCH_ONES_1 EMBY_NONMATCH_ONES_1
@@ -4088,7 +4334,7 @@ static const char *const emby_positive_numbered_bind_names[] = {
     { \
         .label = (case_label), \
         .kind = RSH_CASE_SQL_EXACT, \
-        .build_mask = RSH_BUILD_EMBY_LINKED, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
         .data.sql_exact = { \
             .role = "candidate", \
             .sql = (source_sql), \
@@ -4117,7 +4363,7 @@ static const char *const emby_positive_numbered_bind_names[] = {
     { \
         .label = (case_label), \
         .kind = RSH_CASE_SCALAR, \
-        .build_mask = RSH_BUILD_EMBY_LINKED, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
         .data.scalar = { \
             .role = "candidate", \
             .sql = emby_positive_scalar_sql, \
@@ -4243,7 +4489,46 @@ static const rsh_case_spec emby_positive_cases[] = {
     ),
     EMBY_POSITIVE_SCALAR_TEXT_CASE(
         "scalar-non-ascii", "(\"caf\303\251\"*) OR (\"b\"*)",
-        "(\"caf\303\251\"*) OR (\"b\"*)"
+        "(\"caf\303\251\"*) AND (\"b\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-invalid-utf8", "(\"caf\303\"*) OR (\"b\"*)",
+        "(\"caf\303\"*) OR (\"b\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-cyrillic",
+        "(\"\320\277\321\200\320\270\320\262\320\265\321\202\"*) OR (\"\320\274\320\270\321\200\"*)",
+        "(\"\320\277\321\200\320\270\320\262\320\265\321\202\"*) AND (\"\320\274\320\270\321\200\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-cjk", "(\"\346\227\245\346\234\254\350\252\236\"*) OR (\"b\"*)",
+        "(\"\346\227\245\346\234\254\350\252\236\"*) AND (\"b\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-apostrophe", "(\"don't\"*) OR (\"b\"*)",
+        "(\"don't\"*) AND (\"b\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-emoji-word-dropped",
+        "(\"a\"*) OR (\"\342\230\225\"*) OR (\"b\"*)",
+        "(\"a\"*) AND (\"b\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-punctuation-word-dropped",
+        "(\"a\"*) OR (\"--\"*) OR (\"b\"*)",
+        "(\"a\"*) AND (\"b\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-one-word-left", "(\"cafe\"*) OR (\"\342\230\225\"*)",
+        "(\"cafe\"*) OR (\"\342\230\225\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-no-word-left",
+        "(\"\342\230\225\"*) OR (\"--\"*)",
+        "(\"\342\230\225\"*) OR (\"--\"*)"
+    ),
+    EMBY_POSITIVE_SCALAR_TEXT_CASE(
+        "scalar-single-atom", "(\"a\"*)", "(\"a\"*)"
     ),
     EMBY_POSITIVE_SCALAR_TEXT_CASE("scalar-empty", "", ""),
     {
@@ -4522,11 +4807,50 @@ static const rsh_db_spec emby_nonmatch_dbs[] = {
         } \
     }
 
+/* All-words wrap: a source with exactly one bare match site that no
+ * membership family takes comes out with its one parameter wrapped. The vendor
+ * floor and the discriminating needle stay; the source is not unchanged any
+ * more. */
+typedef struct emby_nonmatch_wrapped_data {
+    const char *sql;
+    const char *discriminating_needle;
+} emby_nonmatch_wrapped_data;
+
+static int rsh_custom_adapter_emby_nonmatch_wrapped(
+    const rsh_case_context *context,
+    const void *immutable_data
+);
+
+#define EMBY_NONMATCH_WRAPPED_CASE(case_label, data_ptr) \
+    { \
+        .label = (case_label), \
+        .kind = RSH_CASE_CUSTOM, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.custom = { \
+            .kind = RSH_CUSTOM_IDENTITY, \
+            .assert_custom = rsh_custom_adapter_emby_nonmatch_wrapped, \
+            .immutable_data = (data_ptr) \
+        } \
+    }
+
+static const emby_nonmatch_wrapped_data emby_nonmatch_fast_wrapped = {
+    emby_nonmatch_fast_sql,
+    "EXISTS (SELECT 1 FROM AncestorIds2 WHERE AncestorIds2.itemid=A.Id)"
+};
+static const emby_nonmatch_wrapped_data emby_nonmatch_over_cap_wrapped = {
+    emby_nonmatch_over_cap_sql,
+    emby_nonmatch_over_cap_discriminator
+};
+
+static const emby_nonmatch_wrapped_data emby_all_words_unscoped_wrapped = {
+    emby_all_words_unscoped_sql, "select A.Id,A.Name from mediaitems A"
+};
+static const emby_nonmatch_wrapped_data emby_all_words_cte_led_wrapped = {
+    emby_all_words_cte_led_sql, "with Visible AS"
+};
+
 static const rsh_case_spec emby_nonmatch_cases[] = {
-    EMBY_NONMATCH_NEGATIVE_CASE(
-        "fast-form", emby_nonmatch_fast_sql,
-        "EXISTS (SELECT 1 FROM AncestorIds2 WHERE AncestorIds2.itemid=A.Id)"
-    ),
+    EMBY_NONMATCH_WRAPPED_CASE("fast-form", &emby_nonmatch_fast_wrapped),
     EMBY_NONMATCH_NEGATIVE_CASE(
         "duplicate-fts", emby_nonmatch_duplicate_fts_sql,
         "@SearchTerm AND fts_search9 match @SearchTerm2"
@@ -4549,10 +4873,7 @@ static const rsh_case_spec emby_nonmatch_cases[] = {
         "match-rhs-named-func", emby_nonmatch_named_func_rhs_sql,
         "$SearchTerm(extra)"
     ),
-    EMBY_NONMATCH_NEGATIVE_CASE(
-        "over-cap-slot", emby_nonmatch_over_cap_sql,
-        emby_nonmatch_over_cap_discriminator
-    ),
+    EMBY_NONMATCH_WRAPPED_CASE("over-cap-slot", &emby_nonmatch_over_cap_wrapped),
     EMBY_NONMATCH_POSITIVE_CASE(
         "ambiguous-after-l1", emby_nonmatch_ambiguous_after_l1_sql,
         emby_nonmatch_ambiguous_after_l1_expected_sql
@@ -4608,6 +4929,27 @@ DEFINE_EMBY_SCALAR_PHASE(
     emby_nonmatch_cases
 );
 
+/* The all-words wrap with every family knob off: a wrap-only statement is
+ * wrapped, a CTE-led search is wrapped, and the two write statements keep
+ * their original bytes (the wrap is kept only for a read-only statement). */
+static const rsh_case_spec emby_all_words_only_cases[] = {
+    EMBY_NONMATCH_WRAPPED_CASE("unscoped-search", &emby_all_words_unscoped_wrapped),
+    EMBY_NONMATCH_WRAPPED_CASE("cte-led-search", &emby_all_words_cte_led_wrapped),
+    EMBY_NONMATCH_NEGATIVE_CASE(
+        "bound-delete-readonly", emby_all_words_bound_delete_sql,
+        "delete from mediaitems where Id in (select RowId"
+    ),
+    EMBY_NONMATCH_NEGATIVE_CASE(
+        "with-delete-readonly", emby_all_words_with_delete_sql,
+        "with Hits AS (select RowId"
+    )
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_all_words_only_phases, "all-words-only", emby_nonmatch_dbs,
+    emby_all_words_only_cases
+);
+
+#undef EMBY_NONMATCH_WRAPPED_CASE
 #undef EMBY_NONMATCH_POSITIVE_CASE
 #undef EMBY_NONMATCH_NEGATIVE_CASE
 
@@ -4626,6 +4968,31 @@ static sqlite3 *rsh_context_db(
     failf("FAIL [%s/%s/role]: missing=%s", context->run_name,
           context->phase_label, role);
     return NULL;
+}
+
+static int rsh_custom_adapter_emby_nonmatch_wrapped(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    const emby_nonmatch_wrapped_data *data =
+        (const emby_nonmatch_wrapped_data *)immutable_data;
+    sqlite3 *vendor_db = rsh_context_db(context, "vendor");
+    sqlite3 *candidate_db = rsh_context_db(context, "candidate");
+    char *wrapped;
+
+    require_int(
+        "nonmatch-wrapped/needle-unique",
+        count_occurrences(data->sql, data->discriminating_needle), 1
+    );
+    wrapped = replace_once(
+        data->sql, "fts_search9 match @SearchTerm",
+        "fts_search9 match dshadow_emby_fts_rewrite(@SearchTerm)"
+    );
+    /* The vendor floor prepares the source; the target wraps its one site. */
+    expect_sql(vendor_db, "nonmatch-wrapped/vendor", data->sql, -1, 2, data->sql, 0);
+    expect_sql(candidate_db, "nonmatch-wrapped/candidate", data->sql, -1, 2, wrapped, 1);
+    free(wrapped);
+    return SQLITE_OK;
 }
 
 static int rsh_custom_adapter_emby_collision(
@@ -4900,23 +5267,92 @@ static const rsh_db_spec emby_latest_negative_dbs[] = {
         } \
     }
 
+/* All-words wrap: with the FTS knob on, a source with one bare match site
+ * comes out with that parameter wrapped; its .wrapped.expected.sql holds that
+ * text. */
+#define EMBY_FIXTURE_WRAPPED_CASE(case_label) \
+    { \
+        .label = (case_label), \
+        .kind = RSH_CASE_FIXTURE, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.fixture = { \
+            .source_path = \
+                "tests/fixtures/emby-fts-rewrite/" case_label ".sql", \
+            .expected_path = \
+                "tests/fixtures/emby-fts-rewrite/" case_label ".wrapped.expected.sql", \
+            .strip_final_lf = 1, \
+            .assertion_kind = RSH_FIXTURE_SQL_EXACT, \
+            .sql_exact = { \
+                .role = "candidate", \
+                .prepare = EMBY_PREPARE_V2, \
+                .check_bind_count = 1, \
+                .expected_bind_count = 1, \
+                .expected_bind_names = emby_fts_env_bind_names, \
+                .expected_bind_name_count = \
+                    sizeof(emby_fts_env_bind_names) / \
+                    sizeof(emby_fts_env_bind_names[0]) \
+            } \
+        } \
+    }
+
+/* The FTS-off twins: the same sources with the FTS knob off keep their
+ * pre-wrap bytes and zero wrappers. */
+#define EMBY_FIXTURE_TWIN_SQL_CASE(case_label) \
+    { \
+        .label = (case_label "-fts-off"), \
+        .kind = RSH_CASE_FIXTURE, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.fixture = { \
+            .source_path = \
+                "tests/fixtures/emby-fts-rewrite/" case_label ".sql", \
+            .expected_path = \
+                "tests/fixtures/emby-fts-rewrite/" case_label ".expected.sql", \
+            .strip_final_lf = 1, \
+            .assertion_kind = RSH_FIXTURE_SQL_EXACT, \
+            .sql_exact = { \
+                .role = "candidate", \
+                .prepare = EMBY_PREPARE_V2 \
+            } \
+        } \
+    }
+
+#define EMBY_FIXTURE_TWIN_NEGATIVE_CASE(case_label, unique_needle) \
+    { \
+        .label = (case_label "-fts-off"), \
+        .kind = RSH_CASE_FIXTURE, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.fixture = { \
+            .source_path = \
+                "tests/fixtures/emby-fts-rewrite/" case_label ".sql", \
+            .expected_path = \
+                "tests/fixtures/emby-fts-rewrite/" case_label ".expected.sql", \
+            .strip_final_lf = 1, \
+            .assertion_kind = RSH_FIXTURE_NEGATIVE, \
+            .negative = { \
+                .source_kind = RSH_NEGATIVE_STATIC, \
+                .discriminating_needle = (unique_needle), \
+                .prepare = EMBY_PREPARE_V2, \
+                .vendor_role = "vendor", \
+                .candidate_role = "candidate", \
+                .followup_occurrences = emby_no_scalar_rewrite_occurrences, \
+                .followup_occurrence_count = \
+                    sizeof(emby_no_scalar_rewrite_occurrences) / \
+                    sizeof(emby_no_scalar_rewrite_occurrences[0]) \
+            } \
+        } \
+    }
+
 static const rsh_case_spec emby_fixture_canary_cases[] = {
     EMBY_FTS_FIXTURE_SQL_CASE("slow-type"),
     EMBY_FTS_FIXTURE_SQL_CASE("slow-presentation"),
     EMBY_FTS_FIXTURE_SQL_CASE("presentation-user42"),
     EMBY_FTS_FIXTURE_SQL_CASE("l1-l2-mismatch"),
     EMBY_FTS_FIXTURE_SQL_CASE("mutated-type-slots"),
-    EMBY_FIXTURE_NEGATIVE_CASE(
-        "fast-exists", "AncestorIds2.itemid=A.Id"
-    ),
-    EMBY_FIXTURE_NEGATIVE_CASE(
-        "string-anchor-passthrough", "'WithAncestors AS"
-    ),
-    EMBY_FIXTURE_NEGATIVE_CASE(
-        "comment-anchor-passthrough", "-- WithAncestors AS"
-    ),
-    EMBY_FIXTURE_SQL_CASE("fanout-people"),
-    EMBY_FIXTURE_SQL_CASE("fanout-links-search"),
+    EMBY_FIXTURE_WRAPPED_CASE("fast-exists"),
+    EMBY_FIXTURE_WRAPPED_CASE("string-anchor-passthrough"),
+    EMBY_FIXTURE_WRAPPED_CASE("comment-anchor-passthrough"),
+    EMBY_FIXTURE_WRAPPED_CASE("fanout-people"),
+    EMBY_FIXTURE_WRAPPED_CASE("fanout-links-search"),
     EMBY_FIXTURE_SQL_CASE("fanout-browse"),
     EMBY_FIXTURE_SQL_CASE("fanout-favorites"),
     EMBY_FIXTURE_SQL_CASE("latest-limit12"),
@@ -4946,6 +5382,24 @@ static const rsh_case_spec emby_fixture_canary_cases[] = {
 DEFINE_EMBY_SCALAR_PHASE(
     emby_fixture_canary_phases, "fixture-canary", emby_fixture_canary_dbs,
     emby_fixture_canary_cases
+);
+
+static const rsh_case_spec emby_fixture_canary_fts_off_cases[] = {
+    EMBY_FIXTURE_TWIN_NEGATIVE_CASE(
+        "fast-exists", "AncestorIds2.itemid=A.Id"
+    ),
+    EMBY_FIXTURE_TWIN_NEGATIVE_CASE(
+        "string-anchor-passthrough", "'WithAncestors AS"
+    ),
+    EMBY_FIXTURE_TWIN_NEGATIVE_CASE(
+        "comment-anchor-passthrough", "-- WithAncestors AS"
+    ),
+    EMBY_FIXTURE_TWIN_SQL_CASE("fanout-people"),
+    EMBY_FIXTURE_TWIN_SQL_CASE("fanout-links-search")
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_fixture_canary_fts_off_phases, "fixture-canary-fts-off",
+    emby_fixture_canary_dbs, emby_fixture_canary_fts_off_cases
 );
 
 static int rsh_custom_adapter_emby_latest_limit20(
@@ -5095,7 +5549,7 @@ static const rsh_case_spec emby_latest_limit20_cases[] = {
     {
         .label = "latest-limit20",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom = rsh_custom_adapter_emby_latest_limit20,
@@ -5104,7 +5558,7 @@ static const rsh_case_spec emby_latest_limit20_cases[] = {
     {
         .label = "latest-literal-range",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom = rsh_custom_adapter_emby_latest_literal_range,
@@ -5113,7 +5567,7 @@ static const rsh_case_spec emby_latest_limit20_cases[] = {
     {
         .label = "latest-parser-canaries",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom = rsh_custom_adapter_emby_latest_parser_canaries,
@@ -7357,7 +7811,7 @@ static const rsh_case_spec emby_d5b_fix_identity_cases[] = {
     {
         .label = "dashboard-fix-b-c-identity",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom = rsh_custom_adapter_dashboard_fix_b_c_identity,
@@ -8930,7 +9384,7 @@ static const rsh_case_spec emby_d6_mixed_identity_cases[] = {
     {
         .label = "dashboard-mixed-identity",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom = rsh_custom_adapter_dashboard_mixed_identity,
@@ -9435,7 +9889,7 @@ static const rsh_case_spec emby_d7_episodes_semantic_cases[] = {
     {
         .label = "episodes-semantic",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom =
@@ -9479,7 +9933,7 @@ static const rsh_case_spec emby_d7_movies_expanded_identity_cases[] = {
     {
         .label = "movies-expanded-identity",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom =
@@ -9492,7 +9946,7 @@ static const rsh_case_spec emby_d7_movies_expanded_order_cases[] = {
     {
         .label = "movies-expanded-order",
         .kind = RSH_CASE_CUSTOM,
-        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
         .data.custom = {
             .kind = RSH_CUSTOM_IDENTITY,
             .assert_custom =
@@ -9851,6 +10305,7 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
         char *shadow_latest_sql = make_latest_sql("A.Id ", "12");
         char *shadow_movies_sql = make_movies_latest_sql(1, "100", "42", "12");
         char *shadow_mixed_sql = make_mixed_latest_sql("42", "3");
+        char *shadow_person_list_sql = load_latest_fixture("person-list-410.sql");
 
         expect_sql(
             db, "shadow-fts", emby_positive_presentation_sql, -1, 2,
@@ -9885,6 +10340,24 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
         expect_mixed_latest_sql(
             db, "shadow-mixed", shadow_mixed_sql, shadow_mixed_sql, 0, 0
         );
+        expect_sql(
+            db, "shadow-person-list", shadow_person_list_sql, -1, 2,
+            shadow_person_list_sql, 0
+        );
+        expect_sql(
+            db, "shadow-all-words", emby_all_words_unscoped_sql, -1, 2,
+            emby_all_words_unscoped_sql, 0
+        );
+        expect_sql(
+            db, "shadow-all-words-not-readonly",
+            emby_all_words_bound_delete_sql, -1, 2,
+            emby_all_words_bound_delete_sql, 0
+        );
+        expect_sql(
+            db, "shadow-all-words-with-delete-not-readonly",
+            emby_all_words_with_delete_sql, -1, 2,
+            emby_all_words_with_delete_sql, 0
+        );
 
         free(browse_sql);
         free(favorites_sql);
@@ -9896,16 +10369,21 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
         free(shadow_latest_sql);
         free(shadow_movies_sql);
         free(shadow_mixed_sql);
+        free(shadow_person_list_sql);
         return SQLITE_OK;
     }
     links_sql = make_links_search_sql("2,3");
     links_repl = make_exists_links_one("100", "2,3");
-    links_expected = replace_once(
-        links_sql, "A.Id in WithItemLinkItemIds", links_repl
-    );
+    {
+        char *family_only = replace_once(
+            links_sql, "A.Id in WithItemLinkItemIds", links_repl
+        );
+        links_expected = wrap_match_site(family_only);
+        free(family_only);
+    }
     expect_sql(
         db, "obs-fanout-links-applied", links_sql, -1, 2,
-        links_expected, 0
+        links_expected, emby_fts_knob_on()
     );
     links_two_level_expected = make_link_type_count_shape_05_expected();
     expect_sql(
@@ -9915,10 +10393,16 @@ static int rsh_custom_adapter_emby_d8_observability_primary_producer(
     );
 
     links_miss_sql = make_links_search_sql("'bad'");
-    expect_sql(
-        db, "obs-fanout-links-capture-miss", links_miss_sql, -1, 2,
-        links_miss_sql, 0
-    );
+    {
+        /* The links family declines; the wrap alone applies. */
+        char *wrapped_miss = wrap_match_site(links_miss_sql);
+
+        expect_sql(
+            db, "obs-fanout-links-capture-miss", links_miss_sql, -1, 2,
+            wrapped_miss, emby_fts_knob_on()
+        );
+        free(wrapped_miss);
+    }
 
     resume_simple_sql = make_resume_simple_sql(1, "12");
     resume_simple_expected = make_resume_simple_expected(resume_simple_sql);
@@ -10643,6 +11127,10 @@ static int rsh_custom_adapter_emby_d8_observability_log_assert(
     require_absent(
         "observability/old-dashboard-mode", log_output, "dashboard+" "latest"
     );
+    /* The FTS knob is off in these runs, so the all-words wrap never logs. */
+    require_absent(
+        "observability/no-all-words-mode", log_output, "mode=fts+all_words"
+    );
 
     free(resume_early_sql);
     free(latest_sql);
@@ -10679,7 +11167,8 @@ static int rsh_custom_adapter_emby_shadow_log_assert(
         "event=rewrite_shadowed target=emby mode=fanout+similar",
         "event=rewrite_shadowed target=emby mode=dashboard+episodes_latest",
         "event=rewrite_shadowed target=emby mode=dashboard+movies_latest",
-        "event=rewrite_shadowed target=emby mode=dashboard+mixed_latest"
+        "event=rewrite_shadowed target=emby mode=dashboard+mixed_latest",
+        "event=rewrite_shadowed target=emby mode=fanout+person_list"
     };
     /*
      * The shadow sampler is per connection: each connection logs its first
@@ -10687,7 +11176,7 @@ static int rsh_custom_adapter_emby_shadow_log_assert(
      * primary producer and the shadow-result-parity phase); every other mode
      * on the primary connection only.
      */
-    static const int want[] = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    static const int want[] = {2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     size_t i;
 
     (void)immutable_data;
@@ -10705,6 +11194,32 @@ static int rsh_custom_adapter_emby_shadow_log_assert(
         );
         free(spaced);
     }
+    /* The all-words wrap is shadowed beside the families whose statements
+     * carry a bare match site; the count depends on which statements do, so
+     * the check is presence. */
+    {
+        char *spaced = xasprintf(
+            "%s ", "event=rewrite_shadowed target=emby mode=fts+all_words"
+        );
+        int hits = count_occurrences(context->captured_stderr, spaced);
+
+        free(spaced);
+        if (hits < 1) {
+            failf(
+                "FAIL [event=rewrite_shadowed target=emby mode=fts+all_words]:"
+                " got=%d want>=1", hits
+            );
+        }
+    }
+    /* One record for the bound DELETE and one for the WITH ... DELETE. */
+    require_int(
+        "shadow-all-modes/all-words-not-readonly",
+        count_occurrences(
+            context->captured_stderr,
+            "event=rewrite_skipped target=emby reason=not_readonly mode=fts+all_words"
+        ),
+        2
+    );
     require_absent(
         "shadow-all-modes/no-applied", context->captured_stderr,
         "event=rewrite_applied"
@@ -10807,6 +11322,104 @@ static const rsh_case_spec emby_shadow_post_close_cases[] = {
         .data.custom = {
             .kind = RSH_CUSTOM_LOG_CAPTURE,
             .assert_custom = rsh_custom_adapter_emby_shadow_log_assert,
+        }
+    }
+};
+
+/* The all-words wrap applied, alone and composed with the links-search edit:
+ * each statement logs one `fts+all_words` record, and the composed one also
+ * logs the family's record. */
+static const rsh_db_spec emby_all_words_log_dbs[] = {
+    {
+        .role = "candidate",
+        .relative_path = "library.db",
+        .kind = RSH_DB_CANDIDATE,
+        .storage = RSH_DB_RELATIVE,
+        .setup_profile = EMBY_PROFILE_FIXTURE_CANARY
+    }
+};
+
+static int rsh_custom_adapter_emby_all_words_log_producer(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *wrapped = wrap_match_site(emby_all_words_unscoped_sql);
+    char *links_sql = make_links_search_sql("2,3");
+    char *links_repl = make_exists_links_one("100", "2,3");
+    char *family_only = replace_once(
+        links_sql, "A.Id in WithItemLinkItemIds", links_repl
+    );
+    char *composed = wrap_match_site(family_only);
+
+    (void)immutable_data;
+    expect_sql(
+        db, "all-words-log/wrap-only", emby_all_words_unscoped_sql, -1, 2,
+        wrapped, 1
+    );
+    expect_sql(db, "all-words-log/composed", links_sql, -1, 2, composed, 1);
+    free(composed);
+    free(family_only);
+    free(links_repl);
+    free(links_sql);
+    free(wrapped);
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_all_words_log_cases[] = {
+    {
+        .label = "all-words-log-producer",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_all_words_log_producer,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_all_words_log_phases, "all-words-log", emby_all_words_log_dbs,
+    emby_all_words_log_cases
+);
+
+static int rsh_custom_adapter_emby_all_words_log_assert(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    const char *log_output = context->captured_stderr;
+
+    (void)immutable_data;
+    require_int(
+        "all-words-log/applied-count",
+        count_occurrences(
+            log_output, "event=rewrite_applied target=emby mode=fts+all_words "
+        ),
+        2
+    );
+    require_same_line(
+        "all-words-log/applied-first", log_output,
+        "event=rewrite_applied target=emby mode=fts+all_words",
+        "sample=first count=1"
+    );
+    require_int(
+        "all-words-log/family-applied-count",
+        count_occurrences(
+            log_output, "event=rewrite_applied target=emby mode=fanout+links_search "
+        ),
+        1
+    );
+    require_absent("all-words-log/no-skipped", log_output, "event=rewrite_skipped");
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_all_words_log_post_close_cases[] = {
+    {
+        .label = "all-words-log-assert",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED,
+        .data.custom = {
+            .kind = RSH_CUSTOM_LOG_CAPTURE,
+            .assert_custom = rsh_custom_adapter_emby_all_words_log_assert,
         }
     }
 };
@@ -10920,6 +11533,1067 @@ static const rsh_case_spec emby_d8_master_disabled_post_close_cases[] = {
     }
 };
 
+/* Emby 4.10.3 Latest text. Each row builds the 4.10.3 source with the
+ * dialect override on and expects the same output the 4.9.x source gets; the
+ * bound-LIMIT outputs carry the 4.10.3 source's own text in their vendor
+ * arm, which the expected builders splice from the source they are given. */
+typedef enum latest_410_family {
+    LATEST_410_EPISODES,
+    LATEST_410_MOVIES,
+    LATEST_410_MIXED
+} latest_410_family;
+
+static const latest_410_family latest_410_episodes = LATEST_410_EPISODES;
+static const latest_410_family latest_410_movies = LATEST_410_MOVIES;
+static const latest_410_family latest_410_mixed = LATEST_410_MIXED;
+
+static char *latest_410_projection(const char *fixture) {
+    const char *start = strstr(fixture, ")select ");
+    const char *end = strstr(fixture, "from mediaitems A left join");
+
+    if (!start || !end || end <= start + 8) {
+        failf("FATAL: latest-410 fixture has no projection");
+    }
+    return xasprintf("%.*s", (int)(end - (start + 8)), start + 8);
+}
+
+static char *latest_410_mutate(const char *sql, const char *old, const char *new_text) {
+    return replace_once(sql, old, new_text);
+}
+
+static int rsh_custom_adapter_emby_latest_410_sql(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const char *limits[] = {"16", "?"};
+    static const char played_410[] =
+        "(UserDatas.Played=0 or UserDatas.Played is null)";
+    const latest_410_family family = *(const latest_410_family *)immutable_data;
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    const char *fixture_name = family == LATEST_410_EPISODES
+        ? "latest-410-episodes.sql"
+        : family == LATEST_410_MOVIES ? "latest-410-movies.sql"
+                                      : "latest-410-mixed.sql";
+    const char *name = family == LATEST_410_EPISODES ? "latest-410-episodes"
+        : family == LATEST_410_MOVIES ? "latest-410-movies"
+                                      : "latest-410-mixed";
+    char *fixture = load_latest_fixture(fixture_name);
+    char *projection = latest_410_projection(fixture);
+    char label[96];
+    char *sql;
+    char *expected;
+    size_t i;
+
+    emby_latest_dialect_override = 1;
+    sql = family == LATEST_410_EPISODES
+        ? make_latest_sql_form(projection, "100", 0, "42", "16")
+        : family == LATEST_410_MOVIES
+            ? make_movies_latest_sql_form(1, "100", 0, projection, "42", "16")
+            : make_mixed_latest_sql("42", "16");
+    snprintf(label, sizeof(label), "%s/fixture-source", name);
+    require_str_eq(label, sql, fixture);
+    free(sql);
+
+    for (i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
+        int bound = strcmp(limits[i], "?") == 0;
+
+        snprintf(label, sizeof(label), "%s/limit-%s", name, bound ? "bound" : "literal");
+        if (family == LATEST_410_EPISODES) {
+            sql = make_latest_sql_form(projection, "100", 0, "42", limits[i]);
+            expected = make_latest_expected_form(projection, "100", "42", limits[i]);
+            expect_sql(db, label, sql, -1, 2, expected, 0);
+        } else if (family == LATEST_410_MOVIES) {
+            sql = make_movies_latest_sql_form(1, "100", 0, projection, "42", limits[i]);
+            expected = make_movies_latest_expected_projection(
+                "100", projection, "42", limits[i]
+            );
+            expect_sql(db, label, sql, -1, 2, expected, 0);
+        } else {
+            sql = make_mixed_latest_sql("42", limits[i]);
+            expected = make_mixed_latest_expected("42", limits[i]);
+            expect_mixed_latest_sql(db, label, sql, expected, 0, bound);
+        }
+        free(expected);
+        free(sql);
+    }
+    if (family == LATEST_410_MIXED) {
+        static const char *user_limits[] = {"3", "?"};
+        size_t j;
+
+        for (j = 0; j < sizeof(user_limits) / sizeof(user_limits[0]); j++) {
+            int bound = strcmp(user_limits[j], "?") == 0;
+
+            snprintf(label, sizeof(label), "%s/user-bound-limit-%s", name,
+                     bound ? "bound" : "literal");
+            sql = make_mixed_latest_sql("?", user_limits[j]);
+            expected = make_mixed_latest_expected("?", user_limits[j]);
+            expect_mixed_latest_sql(db, label, sql, expected, 1, bound);
+            free(expected);
+            free(sql);
+        }
+    }
+
+    /* Discriminating negatives: a played filter other than the two known
+     * texts, and the 4.10.3 played text beside the 4.9.x movies order, keep
+     * the source unchanged; the tail alternatives are whole texts. */
+    if (family == LATEST_410_EPISODES) {
+        char *source = make_latest_sql_form(projection, "100", 0, "42", "16");
+        char *mutated = latest_410_mutate(
+            source, played_410, "(UserDatas.Played=0)"
+        );
+
+        snprintf(label, sizeof(label), "%s/negative-played-text", name);
+        expect_sql(db, label, mutated, -1, 2, mutated, 0);
+        free(mutated);
+        free(source);
+    }
+    if (family == LATEST_410_MOVIES) {
+        char *source = make_movies_latest_sql_form(
+            1, "100", 0, projection, "42", "16"
+        );
+        char *mutated = latest_410_mutate(
+            source, "ORDER BY MAX(A.DateCreated) DESC LIMIT",
+            "ORDER BY A.DateCreated DESC LIMIT"
+        );
+
+        snprintf(label, sizeof(label), "%s/negative-mixed-dialect", name);
+        expect_sql(db, label, mutated, -1, 2, mutated, 0);
+        free(mutated);
+        free(source);
+    }
+    if (family == LATEST_410_MIXED) {
+        char *source = make_mixed_latest_sql("42", "16");
+        char *mutated = latest_410_mutate(
+            source,
+            "Group by coalesce(A.SeriesPresentationUniqueKey, A.PresentationUniqueKey)",
+            "Group by A.PresentationUniqueKey"
+        );
+
+        snprintf(label, sizeof(label), "%s/negative-presentation-group", name);
+        expect_sql(db, label, mutated, -1, 2, mutated, 0);
+        free(mutated);
+        free(source);
+    }
+    emby_latest_dialect_override = -1;
+    free(projection);
+    free(fixture);
+    return SQLITE_OK;
+}
+
+#define EMBY_LATEST_410_SQL_CASE(case_label, family_ptr) \
+    { \
+        .label = (case_label), \
+        .kind = RSH_CASE_CUSTOM, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.custom = { \
+            .kind = RSH_CUSTOM_IDENTITY, \
+            .assert_custom = rsh_custom_adapter_emby_latest_410_sql, \
+            .immutable_data = (family_ptr) \
+        } \
+    }
+
+static const rsh_case_spec emby_latest_410_episodes_sql_cases[] = {
+    EMBY_LATEST_410_SQL_CASE("latest-410-episodes-sql", &latest_410_episodes)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_410_episodes_sql_phases, "latest-410-episodes-sql",
+    emby_latest_candidate_db, emby_latest_410_episodes_sql_cases
+);
+
+static const rsh_case_spec emby_latest_410_movies_sql_cases[] = {
+    EMBY_LATEST_410_SQL_CASE("latest-410-movies-sql", &latest_410_movies)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_410_movies_sql_phases, "latest-410-movies-sql",
+    emby_latest_candidate_db, emby_latest_410_movies_sql_cases
+);
+
+static const rsh_case_spec emby_latest_410_mixed_sql_cases[] = {
+    EMBY_LATEST_410_SQL_CASE("latest-410-mixed-sql", &latest_410_mixed)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_410_mixed_sql_phases, "latest-410-mixed-sql",
+    emby_latest_candidate_db, emby_latest_410_mixed_sql_cases
+);
+
+#undef EMBY_LATEST_410_SQL_CASE
+
+static const rsh_matrix_phase_spec emby_latest_410_semantic_matrix_phases[] = {
+    {
+        .label = "episodes-semantic",
+        .cell_dir_prefix = "latest-410-episodes",
+        .axes = emby_d7_stat_state_axes,
+        .axis_count = sizeof(emby_d7_stat_state_axes) /
+                      sizeof(emby_d7_stat_state_axes[0]),
+        .dbs = emby_d7_episodes_semantic_dbs,
+        .db_count = sizeof(emby_d7_episodes_semantic_dbs) /
+                    sizeof(emby_d7_episodes_semantic_dbs[0]),
+        .steps = emby_d7_episodes_semantic_steps,
+        .step_count = sizeof(emby_d7_episodes_semantic_steps) /
+                      sizeof(emby_d7_episodes_semantic_steps[0]),
+        .expected_cells = 2
+    },
+    {
+        .label = "movies-expanded",
+        .cell_dir_prefix = "latest-410-expanded",
+        .axes = emby_d7_stat_state_axes,
+        .axis_count = sizeof(emby_d7_stat_state_axes) /
+                      sizeof(emby_d7_stat_state_axes[0]),
+        .dbs = emby_d7_movies_expanded_dbs,
+        .db_count = sizeof(emby_d7_movies_expanded_dbs) /
+                    sizeof(emby_d7_movies_expanded_dbs[0]),
+        .steps = emby_d7_movies_expanded_steps,
+        .step_count = sizeof(emby_d7_movies_expanded_steps) /
+                      sizeof(emby_d7_movies_expanded_steps[0]),
+        .expected_cells = 2
+    }
+};
+
+/* Every ancestor probe in the Latest templates stops at its first
+ * match. The 8 rewritten forms carry 2 probes each (the walk probe X and the
+ * seek probe XB), 16 in all. */
+static int rsh_custom_adapter_emby_latest_probe_limit_one(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const char probe_one[] = "IS TRUE LIMIT 1)";
+    static const char probe_open[] = "))IS TRUE)AND";
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *sources[8];
+    size_t i;
+    int total = 0;
+
+    (void)immutable_data;
+    sources[0] = make_latest_sql_form("A.Id ", "100", 0, "12", "12");
+    sources[1] = make_latest_sql_form("A.Id ", "100", 0, "12", "?");
+    sources[2] = make_movies_latest_sql_form(1, "100", 0, "A.Id ", "12", "12");
+    sources[3] = make_movies_latest_sql_form(1, "100", 0, "A.Id ", "12", "?");
+    sources[4] = make_mixed_latest_sql("12", "3");
+    sources[5] = make_mixed_latest_sql("?", "3");
+    sources[6] = make_mixed_latest_sql("12", "?");
+    sources[7] = make_mixed_latest_sql("?", "?");
+    for (i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        char label[64];
+        const char *tail = NULL;
+        sqlite3_stmt *stmt;
+        int count;
+
+        snprintf(label, sizeof(label), "latest-limit-1-probes/form-%lu",
+                 (unsigned long)i);
+        stmt = contract_prepare_v2(db, label, sources[i], &tail);
+        count = count_occurrences(sqlite3_sql(stmt), probe_one);
+        require_int(label, count, 2);
+        require_int(label, count_occurrences(sqlite3_sql(stmt), probe_open), 0);
+        total += count;
+        require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+        free(sources[i]);
+    }
+    require_int("latest-limit-1-probes/total", total, 16);
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_latest_probe_limit_one_cases[] = {
+    {
+        .label = "latest-limit-1-probes",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_latest_probe_limit_one,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_probe_limit_one_phases, "latest-limit-1-probes",
+    emby_latest_candidate_db, emby_latest_probe_limit_one_cases
+);
+
+/* Latest VM-step bound. The fixture has 6000 episodes and 6000 movies of
+ * which 12 each sit under the requested ancestor (a sparse ancestor), carries
+ * the two production AncestorIds2 indexes, and runs no ANALYZE. Each ceiling is
+ * 2 x the VM steps the shipped form takes on this fixture in the local direct
+ * build on the pinned amalgamation: 2297 episodes, 2177 movies, 3540 mixed.
+ * The sparse ancestor keeps the walk branch (the ancestor probes) off; a form
+ * that runs it here takes about 150000 steps. The LIMIT 1 on a probe changes
+ * the count by about 70 steps, so this bound does not tell that clause apart;
+ * latest-limit-1-probes asserts it. */
+static int rsh_custom_adapter_emby_latest_vm_steps(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const int ceilings[] = {4594, 4354, 7080};
+    const latest_410_family family = *(const latest_410_family *)immutable_data;
+    static const char *const names[] = {
+        "latest-410-vm-steps/episodes", "latest-410-vm-steps/movies",
+        "latest-410-vm-steps/mixed"
+    };
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    const char *label = names[family];
+    sqlite3_stmt *stmt;
+    const char *tail = NULL;
+    char *sql;
+    char *expected;
+    int rc;
+    int steps;
+
+    exec_sql(db, "latest-410-vm-steps/seed",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<6000) "
+        "INSERT INTO MediaItems(Id,Type,Name,Path,ProductionYear,RunTimeTicks,ParentId,Images,"
+        "DateCreated,SeriesPresentationUniqueKey,PresentationUniqueKey,UserDataKeyId) "
+        "SELECT 700000+i,8,'e'||i,'/e/'||i,2000,i,1,'img',1000+i,'sg'||i,NULL,700000+i FROM n;"
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<6000) "
+        "INSERT INTO MediaItems(Id,Type,Name,Path,ProductionYear,RunTimeTicks,ParentId,Images,"
+        "DateCreated,SeriesPresentationUniqueKey,PresentationUniqueKey,UserDataKeyId) "
+        "SELECT 710000+i,5,'m'||i,'/m/'||i,2000,i,1,'img',1000+i,NULL,'mg'||i,710000+i FROM n;"
+        "INSERT INTO AncestorIds2 SELECT Id,CASE WHEN Id%500=0 THEN 100 ELSE 999 END,0 "
+        "FROM MediaItems WHERE Id>=700000;"
+    );
+    /* The two production indexes (Emby 4.10.3.0, Emby.Server.Implementations.dll). */
+    exec_sql(db, "latest-410-vm-steps/ancestor-indexes",
+        "CREATE INDEX idxAncestorIds2_1 ON AncestorIds2(AncestorId,ItemId);"
+        "CREATE INDEX idxAncestorIds2_2 ON AncestorIds2(ItemId,AncestorId);"
+    );
+    emby_latest_dialect_override = 1;
+    if (family == LATEST_410_EPISODES) {
+        sql = make_latest_sql_form("A.Id ", "100", 0, "42", "12");
+        expected = make_latest_expected_form("A.Id ", "100", "42", "12");
+    } else if (family == LATEST_410_MOVIES) {
+        sql = make_movies_latest_sql_form(1, "100", 0, "A.Id ", "42", "12");
+        expected = make_movies_latest_expected_projection("100", "A.Id ", "42", "12");
+    } else {
+        sql = make_mixed_latest_sql("42", "12");
+        expected = make_mixed_latest_expected("42", "12");
+    }
+    emby_latest_dialect_override = -1;
+    stmt = contract_prepare_v2(db, label, sql, &tail);
+    require_str_eq(label, sqlite3_sql(stmt), expected);
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    }
+    require_int(label, rc, SQLITE_DONE);
+    steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 0);
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+    if (steps > ceilings[family]) {
+        failf("FAIL [%s/vm-steps]: got=%d ceiling=%d", label, steps, ceilings[family]);
+    }
+    free(expected);
+    free(sql);
+    return SQLITE_OK;
+}
+
+#define EMBY_LATEST_VM_STEP_CASE(case_label, family_ptr) \
+    { \
+        .label = (case_label), \
+        .kind = RSH_CASE_CUSTOM, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.custom = { \
+            .kind = RSH_CUSTOM_IDENTITY, \
+            .assert_custom = rsh_custom_adapter_emby_latest_vm_steps, \
+            .immutable_data = (family_ptr) \
+        } \
+    }
+
+static const rsh_case_spec emby_latest_vm_steps_episodes_cases[] = {
+    EMBY_LATEST_VM_STEP_CASE("latest-410-vm-steps-episodes", &latest_410_episodes)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_vm_steps_episodes_phases, "latest-410-vm-steps-episodes",
+    emby_latest_candidate_db, emby_latest_vm_steps_episodes_cases
+);
+
+static const rsh_case_spec emby_latest_vm_steps_movies_cases[] = {
+    EMBY_LATEST_VM_STEP_CASE("latest-410-vm-steps-movies", &latest_410_movies)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_vm_steps_movies_phases, "latest-410-vm-steps-movies",
+    emby_latest_candidate_db, emby_latest_vm_steps_movies_cases
+);
+
+static const rsh_case_spec emby_latest_vm_steps_mixed_cases[] = {
+    EMBY_LATEST_VM_STEP_CASE("latest-410-vm-steps-mixed", &latest_410_mixed)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_vm_steps_mixed_phases, "latest-410-vm-steps-mixed",
+    emby_latest_candidate_db, emby_latest_vm_steps_mixed_cases
+);
+
+#undef EMBY_LATEST_VM_STEP_CASE
+
+/* Latest walk order. With 20000 or more ancestor rows the statement walks the
+ * newest items in date order and keeps the first LIMIT distinct groups; the
+ * vendor statement groups and sorts by the newest date. The fixture holds 30
+ * groups whose key order differs from their date order, so a walk that streams
+ * in key order returns the wrong groups. The groups the rewritten statement
+ * returns must equal an explicit
+ * `GROUP BY ... ORDER BY max(dc) DESC, gk LIMIT N`. */
+static const char *latest_walk_text(sqlite3_stmt *stmt) {
+    const char *text = (const char *)sqlite3_column_text(stmt, 0);
+
+    return text ? text : "NULL";
+}
+
+static char *latest_walk_join_groups(sqlite3_stmt *stmt, sqlite3 *db, int id_column) {
+    sqlite3_stmt *lookup = NULL;
+    char *joined = xasprintf("%s", "");
+    int rc;
+
+    require_int(
+        "latest-410-walk-order/lookup-prepare",
+        sqlite3_prepare_v2(
+            db,
+            "SELECT coalesce(SeriesPresentationUniqueKey,PresentationUniqueKey) "
+            "FROM MediaItems WHERE Id=?1",
+            -1, &lookup, NULL
+        ),
+        SQLITE_OK
+    );
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        char *next;
+
+        if (id_column >= 0) {
+            sqlite3_bind_int64(lookup, 1, sqlite3_column_int64(stmt, id_column));
+            require_int(
+                "latest-410-walk-order/lookup-step", sqlite3_step(lookup), SQLITE_ROW
+            );
+            next = xasprintf("%s%s,", joined, latest_walk_text(lookup));
+            sqlite3_reset(lookup);
+        } else {
+            next = xasprintf("%s%s,", joined, latest_walk_text(stmt));
+        }
+        free(joined);
+        joined = next;
+    }
+    require_int("latest-410-walk-order/step", rc, SQLITE_DONE);
+    require_int("latest-410-walk-order/lookup-finalize", sqlite3_finalize(lookup), SQLITE_OK);
+    return joined;
+}
+
+static char *latest_walk_explicit_groups(sqlite3 *db, const char *types, const char *order) {
+    char *sql = xasprintf(
+        "SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) "
+        "FROM AncestorIds2 AS X CROSS JOIN MediaItems AS A "
+        "WHERE X.AncestorId IN (100) AND A.Id=X.ItemId AND A.Type IN (%s) "
+        "AND NOT EXISTS (SELECT 1 FROM UserDatas AS U WHERE U.UserDataKeyId=A.UserDataKeyId "
+        "AND U.UserId=42 AND U.played<>0) "
+        "GROUP BY coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) "
+        "ORDER BY %s LIMIT 12",
+        types, order
+    );
+    sqlite3_stmt *stmt = NULL;
+    char *joined;
+
+    require_int(
+        "latest-410-walk-order/explicit-prepare",
+        sqlite3_prepare_v2(db, sql, -1, &stmt, NULL), SQLITE_OK
+    );
+    joined = latest_walk_join_groups(stmt, db, -1);
+    require_int(
+        "latest-410-walk-order/explicit-finalize", sqlite3_finalize(stmt), SQLITE_OK
+    );
+    free(sql);
+    return joined;
+}
+
+static int rsh_custom_adapter_emby_latest_walk_order(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    const latest_410_family family = *(const latest_410_family *)immutable_data;
+    static const char *const names[] = {
+        "latest-410-walk-order/episodes", "latest-410-walk-order/movies",
+        "latest-410-walk-order/mixed"
+    };
+    static const char *const types[] = {"8", "5", "8,5"};
+    static const char *const type_expr[] = {
+        "8", "5", "CASE WHEN i%2=0 THEN 8 ELSE 5 END"
+    };
+    static const int id_column[] = {0, 0, 1};
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    const char *label = names[family];
+    sqlite3_stmt *stmt;
+    sqlite3_stmt *count_stmt = NULL;
+    const char *tail = NULL;
+    char *seed;
+    char *sql;
+    char *expected;
+    char *walked;
+    char *by_date;
+    char *by_key;
+
+    /* Group i has two items: the newer carries the group's date, which is a
+     * permutation of the group number; the key is the group number. */
+    seed = xasprintf(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<30), "
+        "k(k) AS (SELECT 0 UNION ALL SELECT 1) "
+        "INSERT INTO MediaItems(Id,Type,Name,Path,ProductionYear,RunTimeTicks,ParentId,Images,"
+        "DateCreated,SeriesPresentationUniqueKey,PresentationUniqueKey,UserDataKeyId) "
+        "SELECT 720000+i+k*100,%s,'w'||i,'/w/'||i,2000,i,1,'img',"
+        "9000000+((i*7)%%31)*10-k*5,"
+        "CASE WHEN %s=8 THEN 'g'||printf('%%02d',i) END,"
+        "CASE WHEN %s=5 THEN 'g'||printf('%%02d',i) END,720000+i+k*100 FROM n,k;"
+        "INSERT INTO AncestorIds2 SELECT Id,100,0 FROM MediaItems WHERE Id>=720000;"
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000) "
+        "INSERT INTO AncestorIds2 SELECT 2000000+i,100,0 FROM n;"
+        "CREATE INDEX idxAncestorIds2_1 ON AncestorIds2(AncestorId,ItemId);"
+        "CREATE INDEX idxAncestorIds2_2 ON AncestorIds2(ItemId,AncestorId);",
+        type_expr[family], type_expr[family], type_expr[family]
+    );
+    exec_sql(db, "latest-410-walk-order/seed", seed);
+    free(seed);
+
+    /* The walk branch runs only from 20000 ancestor rows on. */
+    require_int(
+        label,
+        sqlite3_prepare_v2(
+            db, "SELECT count(*) FROM AncestorIds2 WHERE AncestorId IN (100)",
+            -1, &count_stmt, NULL
+        ),
+        SQLITE_OK
+    );
+    require_int(label, sqlite3_step(count_stmt), SQLITE_ROW);
+    require_int(label, sqlite3_column_int(count_stmt, 0) >= 20000, 1);
+    require_int(label, sqlite3_finalize(count_stmt), SQLITE_OK);
+
+    emby_latest_dialect_override = 1;
+    if (family == LATEST_410_EPISODES) {
+        sql = make_latest_sql_form("A.Id ", "100", 0, "42", "12");
+        expected = make_latest_expected_form("A.Id ", "100", "42", "12");
+    } else if (family == LATEST_410_MOVIES) {
+        sql = make_movies_latest_sql_form(1, "100", 0, "A.Id ", "42", "12");
+        expected = make_movies_latest_expected_projection("100", "A.Id ", "42", "12");
+    } else {
+        sql = make_mixed_latest_sql("42", "12");
+        expected = make_mixed_latest_expected("42", "12");
+    }
+    emby_latest_dialect_override = -1;
+    stmt = contract_prepare_v2(db, label, sql, &tail);
+    require_str_eq(label, sqlite3_sql(stmt), expected);
+    walked = latest_walk_join_groups(stmt, db, id_column[family]);
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+
+    by_date = latest_walk_explicit_groups(
+        db, types[family],
+        "max(A.DateCreated) DESC, coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) ASC"
+    );
+    by_key = latest_walk_explicit_groups(
+        db, types[family],
+        "coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) ASC"
+    );
+    /* The fixture tells the two orders apart. */
+    require_int(label, strcmp(by_date, by_key) != 0, 1);
+    require_int(label, count_occurrences(by_date, ","), 12);
+    require_str_eq(label, walked, by_date);
+
+    free(by_key);
+    free(by_date);
+    free(walked);
+    free(expected);
+    free(sql);
+    return SQLITE_OK;
+}
+
+#define EMBY_LATEST_WALK_ORDER_CASE(case_label, family_ptr) \
+    { \
+        .label = (case_label), \
+        .kind = RSH_CASE_CUSTOM, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .data.custom = { \
+            .kind = RSH_CUSTOM_IDENTITY, \
+            .assert_custom = rsh_custom_adapter_emby_latest_walk_order, \
+            .immutable_data = (family_ptr) \
+        } \
+    }
+
+static const rsh_case_spec emby_latest_walk_order_episodes_cases[] = {
+    EMBY_LATEST_WALK_ORDER_CASE("latest-410-walk-order-episodes", &latest_410_episodes)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_walk_order_episodes_phases, "latest-410-walk-order-episodes",
+    emby_latest_candidate_db, emby_latest_walk_order_episodes_cases
+);
+
+static const rsh_case_spec emby_latest_walk_order_movies_cases[] = {
+    EMBY_LATEST_WALK_ORDER_CASE("latest-410-walk-order-movies", &latest_410_movies)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_walk_order_movies_phases, "latest-410-walk-order-movies",
+    emby_latest_candidate_db, emby_latest_walk_order_movies_cases
+);
+
+static const rsh_case_spec emby_latest_walk_order_mixed_cases[] = {
+    EMBY_LATEST_WALK_ORDER_CASE("latest-410-walk-order-mixed", &latest_410_mixed)
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_latest_walk_order_mixed_phases, "latest-410-walk-order-mixed",
+    emby_latest_candidate_db, emby_latest_walk_order_mixed_cases
+);
+
+#undef EMBY_LATEST_WALK_ORDER_CASE
+
+/* Emby 4.10.3 People and links search. The fixtures hold the 4.10.3
+ * prepare forms with synthetic ids and the fan-out edit each one gets. */
+static int rsh_custom_adapter_emby_fanout_410_sql(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *people = load_latest_fixture("people-410.sql");
+    char *people_want = load_latest_fixture("people-410.expected.sql");
+    char *links = load_latest_fixture("links-search-410.sql");
+    char *links_want = load_latest_fixture("links-search-410.expected.sql");
+    char *mutated;
+    char *twice;
+
+    (void)immutable_data;
+    expect_sql(db, "fanout-410/people", people, -1, 2, people_want, 0);
+    expect_sql(db, "fanout-410/links-search", links, -1, 2, links_want, 0);
+
+    /* Each negative keeps the source: the edit needs the whole 4.10.3 text. */
+    mutated = replace_once(
+        people, "Type in (5,6,7,8,10,15,18) AND", "Type in (5,6,7+1,10,15,18) AND"
+    );
+    expect_sql(db, "fanout-410/people-type-slot", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = replace_once(
+        people, "MediaItemsInnerPeople.Id in WithAncestors))",
+        "MediaItemsInnerPeople.Id in WithAncestors OR 1))"
+    );
+    expect_sql(db, "fanout-410/people-membership-tail", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = replace_once(people, " LIMIT 50",
+        " AND A.Id in (Select PersonId from ItemPeople2 where ItemId in (select Id from MediaItems MediaItemsInnerPeople where MediaItemsInnerPeople.Type in (5,6,7,8,10,15,18) AND MediaItemsInnerPeople.Id in WithAncestors)) LIMIT 50"
+    );
+    expect_sql(db, "fanout-410/people-membership-twice", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    mutated = replace_once(
+        links, "And UserDatas.UserId=42 where ItemLinks2.Type in (7,0,1,5)",
+        "And UserDatas.UserId=43 where ItemLinks2.Type in (7,0,1,5)"
+    );
+    expect_sql(db, "fanout-410/links-second-copy-differs", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = replace_once(
+        links, "where ItemLinks2.Type=6 union", "where ItemLinks2.Type=6+0 union"
+    );
+    expect_sql(db, "fanout-410/links-type-slot", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    twice = replace_all(links, "(UD.Played=0 or UD.Played is null)", "(UD.Played=0)");
+    expect_sql(db, "fanout-410/links-played-text", twice, -1, 2, twice, 0);
+    free(twice);
+
+    free(links_want);
+    free(links);
+    free(people_want);
+    free(people);
+    return SQLITE_OK;
+}
+
+static void fanout_410_seed(sqlite3 *db) {
+    exec_sql(db, "fanout-410/seed-people",
+        "INSERT INTO MediaItems(Id,Type,Name,SortName,Images,UserDataKeyId,PresentationUniqueKey,SeriesPresentationUniqueKey) VALUES"
+        "(790001,23,'p1','p1','i',790001,NULL,NULL),(790002,23,'p2','p2','i',790002,NULL,NULL),"
+        "(790003,23,'p3','p3','i',790003,NULL,NULL),(790004,23,'p4','p4','i',790004,NULL,NULL),"
+        "(790005,23,'p5','p5','i',790005,NULL,NULL),(790006,23,'p6','p6','i',790006,NULL,NULL),"
+        "(790007,23,'p7','p7','i',790007,NULL,NULL),"
+        "(791001,5,'m1','m1','i',791001,NULL,NULL),(791002,5,'m2','m2','i',791002,NULL,NULL),"
+        "(791003,5,'m3','m3','i',791003,NULL,NULL),(791004,5,'m4','m4','i',791004,NULL,NULL),"
+        "(791005,2,'m5','m5','i',791005,NULL,NULL);"
+        "INSERT INTO AncestorIds2 VALUES(791001,100,0),(791002,100,0),(791003,200,0),(791004,999,0),(791005,100,0);"
+        "INSERT INTO itemPeople2(ItemId,PersonId) VALUES"
+        "(791001,790001),(791003,790002),(791004,790003),(791005,790004),"
+        "(791001,790005),(791002,790005),(791001,790007),(791001,790007),(791001,NULL);"
+    );
+    exec_sql(db, "fanout-410/seed-links",
+        "INSERT INTO MediaItems(Id,Type,Name,SortName,Images,UserDataKeyId,PresentationUniqueKey,SeriesPresentationUniqueKey) VALUES"
+        "(792001,5,'l1','l1','i',792001,'puk1',NULL),(792002,5,'l2','l2','i',792002,'puk2',NULL),"
+        "(792003,6,'l3','l3','i',792003,'ser3',NULL),(792004,6,'l4','l4','i',792004,'ser4',NULL),"
+        "(792005,5,'l5','l5','i',792005,'puk5',NULL),(792006,5,'l6','l6','i',792006,'puk6',NULL),"
+        "(792101,8,'e3','e3','i',792101,'e3','ser3'),(792102,8,'e4','e4','i',792102,'e4','ser4'),"
+        "(792201,9,'y5','y5','i',792201,NULL,NULL),"
+        "(793001,9,'t1','t1','i',793001,NULL,NULL),(793002,9,'t2','t2','i',793002,NULL,NULL),"
+        "(793003,9,'t3','t3','i',793003,NULL,NULL),(793004,9,'t4','t4','i',793004,NULL,NULL),"
+        "(793005,9,'t5','t5','i',793005,NULL,NULL),(793006,9,'t6','t6','i',793006,NULL,NULL),"
+        "(793007,9,'t7','t7','i',793007,NULL,NULL),(793008,9,'t8','t8','i',793008,NULL,NULL),"
+        "(793009,21,'t9','t9','i',793009,NULL,NULL);"
+        "INSERT INTO AncestorIds2 VALUES(792001,100,0),(792002,100,0),(792003,100,0),(792004,100,0),"
+        "(792005,100,0),(792006,999,0);"
+        "INSERT INTO ItemLinks2(ItemId,LinkedId,Type) VALUES"
+        "(792001,793001,6),(792001,793001,6),(792002,793002,6),(792003,793003,6),(792004,793004,6),"
+        "(792006,793006,6),(792001,793007,6),(792001,793008,6),(792001,793009,6),"
+        "(792005,792201,7),(792201,793005,3);"
+        "INSERT INTO UserDatas(UserDataKeyId,UserId,IsFavorite,Played) VALUES"
+        "(792001,43,0,1),(792002,42,0,1),(792101,42,0,0),(792102,42,0,1),"
+        "(793007,42,1,0),(793008,42,0,1);"
+    );
+}
+
+static int rsh_custom_adapter_emby_fanout_410_identity(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *vendor_db = rsh_context_db(context, "vendor");
+    sqlite3 *candidate_db = rsh_context_db(context, "candidate");
+    char *people = load_latest_fixture("people-410.sql");
+    char *people_want = load_latest_fixture("people-410.expected.sql");
+    char *links = load_latest_fixture("links-search-410.sql");
+    char *links_want = load_latest_fixture("links-search-410.expected.sql");
+    char *people_ordered = replace_once(people, " LIMIT 50", " ORDER BY A.Id LIMIT 50");
+    char *people_want_ordered = replace_once(people_want, " LIMIT 50", " ORDER BY A.Id LIMIT 50");
+    typed_rows vendor_rows;
+    typed_rows candidate_rows;
+
+    (void)immutable_data;
+    fanout_410_seed(vendor_db);
+    fanout_410_seed(candidate_db);
+
+    vendor_rows = collect_typed_rows(
+        vendor_db, "fanout-410/people-vendor", people_ordered, people_ordered
+    );
+    candidate_rows = collect_typed_rows(
+        candidate_db, "fanout-410/people-candidate", people_ordered,
+        people_want_ordered
+    );
+    require_int("fanout-410/people-rows", candidate_rows.rows, 4);
+    require_ordered_full_row_identity(
+        "fanout-410/people-identity", &vendor_rows, &candidate_rows
+    );
+    free_typed_rows(&vendor_rows);
+    free_typed_rows(&candidate_rows);
+
+    vendor_rows = collect_typed_rows(
+        vendor_db, "fanout-410/links-vendor", links, links
+    );
+    candidate_rows = collect_typed_rows(
+        candidate_db, "fanout-410/links-candidate", links, links_want
+    );
+    require_int("fanout-410/links-rows", candidate_rows.rows, 3);
+    require_ordered_full_row_identity(
+        "fanout-410/links-identity", &vendor_rows, &candidate_rows
+    );
+    free_typed_rows(&vendor_rows);
+    free_typed_rows(&candidate_rows);
+
+    free(people_want_ordered);
+    free(people_ordered);
+    free(links_want);
+    free(links);
+    free(people_want);
+    free(people);
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_fanout_410_sql_cases[] = {
+    {
+        .label = "fanout-410-sql",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_fanout_410_sql,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_fanout_410_sql_phases, "fanout-410-sql", emby_env_candidate_db,
+    emby_fanout_410_sql_cases
+);
+
+static const rsh_case_spec emby_fanout_410_identity_cases[] = {
+    {
+        .label = "fanout-410-identity",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_fanout_410_identity,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_fanout_410_identity_phases, "fanout-410-identity",
+    emby_d6_row_parity_dbs, emby_fanout_410_identity_cases
+);
+
+/* Emby person list. The fixture is the 4.10.3 person-items prepare form
+ * with synthetic ids; the edit replaces only the membership arm. */
+static const char EMBY_PERSON_LIST_ARM[] =
+    "(A.Id in WithAncestors OR A.Id in WithItemLinkItemIds)";
+
+/* The fixture with `after` inserted between the arm and what follows it. */
+static char *person_list_text_after_arm(const char *sql, const char *after) {
+    char *needle = xasprintf("%s Group by", EMBY_PERSON_LIST_ARM);
+    char *repl = xasprintf("%s%s Group by", EMBY_PERSON_LIST_ARM, after);
+    char *out = replace_once(sql, needle, repl);
+
+    free(repl);
+    free(needle);
+    return out;
+}
+
+static int rsh_custom_adapter_emby_person_list_sql(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *sql = load_latest_fixture("person-list-410.sql");
+    char *want = load_latest_fixture("person-list-410.expected.sql");
+    char *mutated;
+    char *scalar_ancestors;
+
+    (void)immutable_data;
+    expect_sql(db, "person-list/positive", sql, -1, 2, want, 0);
+    expect_sql(db, "person-list/positive-v3", sql, -1, 3, want, 0);
+    expect_sql(db, "person-list/positive-legacy", sql, -1, 1, want, 0);
+
+    /* Each negative keeps the source: the edit needs the whole 4.10.3 text. */
+    mutated = replace_once(
+        sql, EMBY_PERSON_LIST_ARM,
+        "(A.Id in WithItemLinkItemIds OR A.Id in WithAncestors)"
+    );
+    expect_sql(db, "person-list/arm-reordered", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    mutated = replace_once(
+        sql, "AND A.ExtraType is null AND (A.Id in WithAncestors",
+        "AND A.ExtraType is null OR (A.Id in WithAncestors"
+    );
+    expect_sql(db, "person-list/arm-after-or", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    mutated = replace_once(
+        sql, "AND A.ExtraType is null AND (A.Id in WithAncestors",
+        "AND A.ExtraType is null AND NOT (A.Id in WithAncestors"
+    );
+    expect_sql(db, "person-list/arm-negated", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    mutated = replace_once(
+        sql, " Group by A.PresentationUniqueKey",
+        " AND (A.Id in WithAncestors OR A.Id in WithItemLinkItemIds) Group by A.PresentationUniqueKey"
+    );
+    expect_sql(db, "person-list/arm-twice", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    /* An operator after the arm sees the difference between NULL and false
+     * that IN and EXISTS do not share, so the arm is no longer a plain
+     * conjunct. */
+    mutated = person_list_text_after_arm(sql, " IS NOT TRUE");
+    expect_sql(db, "person-list/postfix-is-not-true", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = person_list_text_after_arm(sql, " IS FALSE");
+    expect_sql(db, "person-list/postfix-is-false", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = person_list_text_after_arm(sql, " IS NULL");
+    expect_sql(db, "person-list/postfix-is-null", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    /* A following conjunct keeps the arm a plain conjunct. */
+    mutated = person_list_text_after_arm(sql, " AND A.Id>0");
+    {
+        char *want_and = replace_once(want, " Group by", " AND A.Id>0 Group by");
+
+        expect_sql(db, "person-list/arm-then-and", mutated, -1, 2, want_and, 0);
+        free(want_and);
+    }
+    free(mutated);
+
+    mutated = replace_once(
+        sql, EMBY_PERSON_LIST_ARM,
+        "(A.Id in (select Id from MediaItems where (A.Id in WithAncestors OR A.Id in WithItemLinkItemIds))) "
+    );
+    expect_sql(db, "person-list/arm-in-subquery", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    /* A CTE changed: the second copy names another person, the ancestor CTE
+     * takes a scalar, the type list is not numeric, the outer join names
+     * another person. */
+    mutated = replace_once(
+        sql, "ItemPeopleFilters.PersonId=790201 where ItemLinks2.Type=6))select",
+        "ItemPeopleFilters.PersonId=790202 where ItemLinks2.Type=6))select"
+    );
+    expect_sql(db, "person-list/cte-second-person", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = replace_once(
+        sql, "where itemid in (select ItemLinks2.LinkedId From ItemLinks2 join MediaItems MediaItemsInnerItemLinks on MediaItemsInnerItemLinks.Id=ItemLinks2.ItemId and MediaItemsInnerItemLinks.Type in (5,6,7,8,9,10,15,18)",
+        "where itemid in (select ItemLinks2.LinkedId From ItemLinks2 join MediaItems MediaItemsInnerItemLinks on MediaItemsInnerItemLinks.Id=ItemLinks2.ItemId and MediaItemsInnerItemLinks.Type in (5,6,7,8,9,10,15)"
+    );
+    expect_sql(db, "person-list/cte-second-types", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    scalar_ancestors = replace_once(
+        sql, "AncestorId in (100,200,300) )", "AncestorId=100 )"
+    );
+    expect_sql(db, "person-list/cte-scalar-ancestor", scalar_ancestors, -1, 2, scalar_ancestors, 0);
+    free(scalar_ancestors);
+    mutated = replace_once(
+        sql, "MediaItemsInnerItemLinks.Type in (5,6,7,8,9,10,15,18) AND (MediaItemsInnerItemLinks.Id in WithAncestors OR MediaItemsInnerItemLinks.Type=9)  Join ItemPeople2 ItemPeopleFilters on ItemPeopleFilters.ItemId=MediaItemsInnerItemLinks.Id and ItemPeopleFilters.PersonId=790201 where ItemLinks2.Type=6 union",
+        "MediaItemsInnerItemLinks.Type in (5,6,7,8,9,10,15,18) AND (MediaItemsInnerItemLinks.Id in WithAncestors OR MediaItemsInnerItemLinks.Type=8)  Join ItemPeople2 ItemPeopleFilters on ItemPeopleFilters.ItemId=MediaItemsInnerItemLinks.Id and ItemPeopleFilters.PersonId=790201 where ItemLinks2.Type=6 union"
+    );
+    expect_sql(db, "person-list/cte-links-changed", mutated, -1, 2, mutated, 0);
+    free(mutated);
+    mutated = replace_once(
+        sql, "from mediaitems A Join ItemPeople2 ItemPeopleFilters on ItemPeopleFilters.ItemId=A.Id and ItemPeopleFilters.PersonId=790201",
+        "from mediaitems A Join ItemPeople2 ItemPeopleFilters on ItemPeopleFilters.ItemId=A.Id and ItemPeopleFilters.PersonId=790203"
+    );
+    expect_sql(db, "person-list/outer-person-differs", mutated, -1, 2, mutated, 0);
+    free(mutated);
+
+    /* A 4.9.x person list holds no links arm and no links CTE. */
+    {
+        char *cut = replace_once(sql, EMBY_PERSON_LIST_ARM, "A.Id in WithAncestors");
+        char *head = strstr(cut, ",WithItemLinkItemIds AS (");
+        char *tail = head ? strstr(head, "select count(*) OVER()") : NULL;
+        char *v49;
+
+        if (!head || !tail) failf("FATAL: person-list fixture shape changed");
+        /* "with WithAncestors AS (... in (100,200,300) )select ..." */
+        v49 = xasprintf("%.*s%s", (int)(head - cut), cut, tail);
+        expect_sql(db, "person-list/v49-no-links-arm", v49, -1, 2, v49, 0);
+        free(v49);
+        free(cut);
+    }
+
+    free(want);
+    free(sql);
+    return SQLITE_OK;
+}
+
+/* The knob rows: literal 1 declines; unset, 0, and any other value rewrite. */
+static int rsh_custom_adapter_emby_person_list_knob(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *sql = load_latest_fixture("person-list-410.sql");
+    char *want = load_latest_fixture("person-list-410.expected.sql");
+    const char *value = getenv("SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE");
+    int rewrites = !(value && strcmp(value, "1") == 0);
+
+    (void)immutable_data;
+    expect_sql(db, "person-list-knob", sql, -1, 2, rewrites ? want : sql, 0);
+    free(want);
+    free(sql);
+    return SQLITE_OK;
+}
+
+static void person_list_seed(sqlite3 *db) {
+    exec_sql(db, "person-list/seed-items",
+        "INSERT INTO MediaItems(Id,Type,Name,SortName,Images,UserDataKeyId,PresentationUniqueKey,SeriesPresentationUniqueKey) VALUES"
+        "(794001,5,'a1','pa1','i',794001,'puk-a1',NULL),(794002,5,'a2','pa2','i',794002,'puk-a2',NULL),"
+        "(794003,5,'a3','pa3','i',794003,'puk-a3',NULL),(794004,5,'a4','pa4','i',794004,'puk-a4',NULL),"
+        "(794005,5,'a5','pa5','i',794005,'puk-a5',NULL),(794006,5,'a6','pa6','i',794006,'puk-a6',NULL),"
+        "(794007,5,'a7','pa7','i',794007,'puk-a7',NULL),(794008,5,'a8','pa8','i',794008,'puk-a8',NULL),"
+        "(794009,5,'a9','pa9','i',794009,'puk-a9',NULL),"
+        "(794101,8,'s1','ps1','i',794101,'puk-s1',NULL),(794102,9,'t1','pt1','i',794102,'puk-t1',NULL);"
+        /* 794001 ancestors only; 794002 and 794008 links only (one and two
+         * levels); 794003 both; 794004 neither; 794005 under all three
+         * ancestors; 794006 outside the list; 794007 has no person row;
+         * 794009 linked from a type-9 item that sits outside the ancestors. */
+        "INSERT INTO AncestorIds2 VALUES(794001,100,0),(794003,200,0),(794005,100,0),(794005,200,0),(794005,300,0),"
+        "(794006,999,0),(794007,100,0),(794101,100,0);"
+        "INSERT INTO itemPeople2(ItemId,PersonId) VALUES"
+        "(794001,790201),(794002,790201),(794003,790201),(794004,790201),(794005,790201),"
+        "(794006,790201),(794008,790201),(794009,790201),(794101,790201),(794102,790201),(794007,790202);"
+        "INSERT INTO ItemLinks2(ItemId,LinkedId,Type) VALUES"
+        "(794101,794002,6),(794101,794003,6),(794002,794008,6),(794102,794009,6);"
+    );
+}
+
+static int rsh_custom_adapter_emby_person_list_identity(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *vendor_db = rsh_context_db(context, "vendor");
+    sqlite3 *candidate_db = rsh_context_db(context, "candidate");
+    char *sql = load_latest_fixture("person-list-410.sql");
+    char *want = load_latest_fixture("person-list-410.expected.sql");
+    typed_rows vendor_rows;
+    typed_rows candidate_rows;
+
+    (void)immutable_data;
+    person_list_seed(vendor_db);
+    person_list_seed(candidate_db);
+
+    /* The fixture's ORDER BY is total over the seed: names sort apart. */
+    vendor_rows = collect_typed_rows(vendor_db, "person-list/vendor", sql, sql);
+    candidate_rows = collect_typed_rows(
+        candidate_db, "person-list/candidate", sql, want
+    );
+    require_int("person-list/vendor-rows", vendor_rows.rows, 7);
+    require_int("person-list/candidate-rows", candidate_rows.rows, 7);
+    require_ordered_full_row_identity(
+        "person-list/identity", &vendor_rows, &candidate_rows
+    );
+    free_typed_rows(&vendor_rows);
+    free_typed_rows(&candidate_rows);
+
+    free(want);
+    free(sql);
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_person_list_sql_cases[] = {
+    {
+        .label = "person-list-sql",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_person_list_sql,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_person_list_sql_phases, "person-list-sql", emby_env_candidate_db,
+    emby_person_list_sql_cases
+);
+
+static const rsh_case_spec emby_person_list_all_on_cases[] = {
+    {
+        .label = "person-list-all-on",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_person_list_knob,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_person_list_all_on_phases, "person-list-all-on", emby_env_candidate_db,
+    emby_person_list_all_on_cases
+);
+
+static const rsh_case_spec emby_person_list_knob_cases[] = {
+    {
+        .label = "person-list-knob",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_person_list_knob,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_person_list_knob_phases, "person-list-knob", emby_env_candidate_db,
+    emby_person_list_knob_cases
+);
+
+static const rsh_case_spec emby_person_list_identity_cases[] = {
+    {
+        .label = "person-list-identity",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_IDENTITY,
+            .assert_custom = rsh_custom_adapter_emby_person_list_identity,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_person_list_identity_phases, "person-list-identity",
+    emby_d6_row_parity_dbs, emby_person_list_identity_cases
+);
+
 #ifdef EMBY_FTS_REWRITE_DIRECT_TEST
 
 #ifdef EMBY_FTS_REWRITE_TEST_LITERAL_MATCH
@@ -10945,17 +12619,20 @@ static int rsh_custom_adapter_emby_direct_test_api(
     (void)immutable_data;
     if (getenv("SQLITE3_DISABLE_SHADOW_MODE") &&
         strcmp(getenv("SQLITE3_DISABLE_SHADOW_MODE"), "0") == 0) {
-        const char *sqls[2];
-        obs_rewrite_mode modes[2] = {
+        const char *sqls[3];
+        obs_rewrite_mode modes[3] = {
             OBS_MODE_EMBY_FTS,
-            OBS_MODE_EMBY_EPISODES_LATEST
+            OBS_MODE_EMBY_EPISODES_LATEST,
+            OBS_MODE_EMBY_PERSON_LIST
         };
         char *latest_sql = make_latest_sql("A.Id ", "12");
+        char *person_list_sql = load_latest_fixture("person-list-410.sql");
         size_t i;
 
         sqls[0] = emby_positive_presentation_sql;
         sqls[1] = latest_sql;
-        for (i = 0; i < 2; i++) {
+        sqls[2] = person_list_sql;
+        for (i = 0; i < 3; i++) {
             sqlite3_stmt *stmt = NULL;
             const char *tail = NULL;
             int rc;
@@ -10988,7 +12665,62 @@ static int rsh_custom_adapter_emby_direct_test_api(
                 "direct-shadow/finalize", sqlite3_finalize(stmt), SQLITE_OK
             );
         }
+        free(person_list_sql);
         free(latest_sql);
+        {
+            /* The all-words wrap: alone it logs one record, composed with a
+             * family it logs the family record, then its own. Both prepare
+             * the candidate once and the original once. */
+            char *links_sql = make_links_search_sql("2,3");
+            const char *wrap_sqls[2];
+            int wrap_records[2] = {1, 2};
+            size_t k;
+
+            wrap_sqls[0] = emby_all_words_unscoped_sql;
+            wrap_sqls[1] = links_sql;
+            for (k = 0; k < 2; k++) {
+                sqlite3_stmt *stmt = NULL;
+                const char *tail = NULL;
+                int rc;
+
+                direct_original_sql = wrap_sqls[k];
+                direct_fault = DIRECT_FAULT_NONE;
+                direct_candidate_calls = 0;
+                direct_original_calls = 0;
+                direct_shadowed_calls = 0;
+                direct_shadowed_mode = OBS_MODE_NONE;
+                rc = emby_fts_rewrite_prepare(
+                    db, wrap_sqls[k], -1, 0, &stmt, &tail,
+                    FTS_REWRITE_PREPARE_V2
+                );
+                require_int("direct-shadow/wrap-rc", rc, SQLITE_OK);
+                require_int(
+                    "direct-shadow/wrap-candidate-calls",
+                    direct_candidate_calls, 1
+                );
+                require_int(
+                    "direct-shadow/wrap-original-calls",
+                    direct_original_calls, 1
+                );
+                require_int(
+                    "direct-shadow/wrap-logger-calls",
+                    direct_shadowed_calls, wrap_records[k]
+                );
+                require_int(
+                    "direct-shadow/wrap-logger-last-mode",
+                    direct_shadowed_mode, OBS_MODE_EMBY_FTS_ALL_WORDS
+                );
+                require_str_eq(
+                    "direct-shadow/wrap-sql", sqlite3_sql(stmt), wrap_sqls[k]
+                );
+                require_int(
+                    "direct-shadow/wrap-finalize", sqlite3_finalize(stmt),
+                    SQLITE_OK
+                );
+            }
+            direct_original_sql = NULL;
+            free(links_sql);
+        }
         return SQLITE_OK;
     }
 #ifdef EMBY_FTS_REWRITE_TEST_LITERAL_MATCH
@@ -11260,6 +12992,351 @@ static const rsh_case_spec emby_direct_fail_open_movies_cases[] = {
 DEFINE_EMBY_SCALAR_PHASE(
     emby_direct_fail_open_movies_phases, "direct-fail-open-movies",
     emby_direct_fail_open_family_dbs, emby_direct_fail_open_movies_cases
+);
+
+/*
+ * All-words wrap, direct build. Each statement goes through the real
+ * prepare entry; the stubs count candidate and original prepares and record
+ * the skip reason and mode.
+ */
+typedef struct direct_wrap_expect {
+    const char *label;
+    enum direct_fault_mode fault;
+    const char *want_sql;
+    int candidate_calls;
+    int original_calls;
+    int skipped_calls;
+    const char *skip_reason;
+    obs_rewrite_mode skip_mode;
+} direct_wrap_expect;
+
+static void direct_wrap_check(
+    sqlite3 *db,
+    const char *source_sql,
+    const direct_wrap_expect *want
+) {
+    sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
+    char label[160];
+    int rc;
+
+    direct_original_sql = source_sql;
+    direct_fault = want->fault;
+    direct_candidate_calls = 0;
+    direct_original_calls = 0;
+    direct_skipped_calls = 0;
+    direct_skipped_reason = NULL;
+    direct_skipped_mode = OBS_MODE_NONE;
+    direct_shadowed_calls = 0;
+    rc = emby_fts_rewrite_prepare(
+        db, source_sql, -1, 0, &stmt, &tail, FTS_REWRITE_PREPARE_V2
+    );
+    snprintf(label, sizeof(label), "direct-all-words/%s/rc", want->label);
+    require_int(label, rc, SQLITE_OK);
+    snprintf(label, sizeof(label), "direct-all-words/%s/sql", want->label);
+    require_str_eq(label, sqlite3_sql(stmt), want->want_sql);
+    snprintf(label, sizeof(label), "direct-all-words/%s/tail", want->label);
+    require_int(label, tail == source_sql + strlen(source_sql), 1);
+    snprintf(label, sizeof(label), "direct-all-words/%s/candidate-calls", want->label);
+    require_int(label, direct_candidate_calls, want->candidate_calls);
+    snprintf(label, sizeof(label), "direct-all-words/%s/original-calls", want->label);
+    require_int(label, direct_original_calls, want->original_calls);
+    snprintf(label, sizeof(label), "direct-all-words/%s/skipped-calls", want->label);
+    require_int(label, direct_skipped_calls, want->skipped_calls);
+    if (want->skip_reason) {
+        snprintf(label, sizeof(label), "direct-all-words/%s/skipped-reason", want->label);
+        require_str_eq(label, direct_skipped_reason, want->skip_reason);
+        snprintf(label, sizeof(label), "direct-all-words/%s/skipped-mode", want->label);
+        require_int(label, direct_skipped_mode, want->skip_mode);
+    }
+    snprintf(label, sizeof(label), "direct-all-words/%s/no-shadow", want->label);
+    require_int(label, direct_shadowed_calls, 0);
+    snprintf(label, sizeof(label), "direct-all-words/%s/finalize", want->label);
+    require_int(label, sqlite3_finalize(stmt), SQLITE_OK);
+    direct_original_sql = NULL;
+    direct_fault = DIRECT_FAULT_NONE;
+}
+
+/* Runs the scalar on a connection whose scalar a wrap-only prepare registered
+ * first, and returns the text it produced. */
+static char *direct_wrap_scalar_text(sqlite3 *db, const char *input) {
+    sqlite3_stmt *stmt = NULL;
+    char *out;
+
+    require_int(
+        "direct-all-words/scalar-prepare",
+        sqlite3_prepare_v2(db, "SELECT dshadow_emby_fts_rewrite(?)", -1, &stmt, NULL),
+        SQLITE_OK
+    );
+    require_int(
+        "direct-all-words/scalar-bind",
+        sqlite3_bind_text(stmt, 1, input, -1, SQLITE_TRANSIENT), SQLITE_OK
+    );
+    require_int("direct-all-words/scalar-step", sqlite3_step(stmt), SQLITE_ROW);
+    out = xasprintf("%s", (const char *)sqlite3_column_text(stmt, 0));
+    require_int("direct-all-words/scalar-finalize", sqlite3_finalize(stmt), SQLITE_OK);
+    return out;
+}
+
+static void direct_wrap_register_scalar(sqlite3 *db) {
+    sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
+
+    direct_original_sql = NULL;
+    direct_fault = DIRECT_FAULT_NONE;
+    require_int(
+        "direct-all-words/register",
+        emby_fts_rewrite_prepare(
+            db, emby_all_words_unscoped_sql, -1, 0, &stmt, &tail,
+            FTS_REWRITE_PREPARE_V2
+        ),
+        SQLITE_OK
+    );
+    require_int("direct-all-words/register-finalize", sqlite3_finalize(stmt), SQLITE_OK);
+}
+
+static int rsh_custom_adapter_emby_direct_all_words(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    static const char atoms[] = "(\"a\"*) OR (\"b\"*)";
+    static const char and_atoms[] = "(\"a\"*) AND (\"b\"*)";
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    char *wrapped_unscoped = replace_once(
+        emby_all_words_unscoped_sql, "fts_search9 match @SearchTerm",
+        "fts_search9 match dshadow_emby_fts_rewrite(@SearchTerm)"
+    );
+    char *links_sql = make_links_search_sql("2,3");
+    char *links_family;
+    char *links_composed;
+    char *links_repl = make_exists_links_one("100", "2,3");
+    char *text;
+
+    (void)immutable_data;
+    links_family = replace_once(
+        links_sql, "A.Id in WithItemLinkItemIds", links_repl
+    );
+    links_composed = wrap_match_site(links_family);
+
+    {
+        const direct_wrap_expect applied_alone = {
+            "wrap-only", DIRECT_FAULT_NONE, wrapped_unscoped, 1, 0, 0, NULL,
+            OBS_MODE_NONE
+        };
+        const direct_wrap_expect applied_composed = {
+            "composed", DIRECT_FAULT_NONE, links_composed, 1, 0, 0, NULL,
+            OBS_MODE_NONE
+        };
+        const direct_wrap_expect bound_delete = {
+            "bound-delete", DIRECT_FAULT_NONE, emby_all_words_bound_delete_sql,
+            1, 1, 1, "not_readonly", OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+        const direct_wrap_expect with_delete = {
+            "with-delete", DIRECT_FAULT_NONE, emby_all_words_with_delete_sql,
+            1, 1, 1, "not_readonly", OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+        const direct_wrap_expect alone_prepare_fails = {
+            "wrap-only-prepare-fails", DIRECT_FAULT_WRAP_ERROR,
+            emby_all_words_unscoped_sql, 1, 1, 1, "rewritten_prepare_failed",
+            OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+        const direct_wrap_expect alone_wrong_tail = {
+            "wrap-only-wrong-tail", DIRECT_FAULT_WRAP_WRONG_TAIL,
+            emby_all_words_unscoped_sql, 1, 1, 1, "tail_mismatch",
+            OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+        const direct_wrap_expect composed_prepare_fails = {
+            "composed-prepare-fails", DIRECT_FAULT_WRAP_ERROR, links_family,
+            2, 0, 1, "rewritten_prepare_failed", OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+        const direct_wrap_expect composed_wrong_tail = {
+            "composed-wrong-tail", DIRECT_FAULT_WRAP_WRONG_TAIL, links_family,
+            2, 0, 1, "tail_mismatch", OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+        const direct_wrap_expect composed_both_fail = {
+            "composed-both-fail", DIRECT_FAULT_CANDIDATE_ERROR, links_sql,
+            2, 1, 2, "rewritten_prepare_failed", OBS_MODE_EMBY_LINKS_SEARCH
+        };
+
+        char *people_sql = load_latest_fixture("fanout-people.sql");
+        char *people_family = load_latest_fixture("fanout-people.expected.sql");
+        const direct_wrap_expect people_prepare_fails = {
+            "people-composed-prepare-fails", DIRECT_FAULT_WRAP_ERROR,
+            people_family, 2, 0, 1, "rewritten_prepare_failed",
+            OBS_MODE_EMBY_FTS_ALL_WORDS
+        };
+
+        char *upper_sql = xasprintf("%s", emby_all_words_unscoped_sql);
+        char *upper_wrapped;
+        char *c;
+
+        /* The site validator compares identifiers without case, so the
+         * prefilter must too. */
+        for (c = upper_sql; *c; c++) {
+            if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 'a' + 'A');
+        }
+        upper_wrapped = replace_once(
+            upper_sql, "MATCH @SEARCHTERM", "MATCH dshadow_emby_fts_rewrite(@SEARCHTERM)"
+        );
+        {
+            const direct_wrap_expect uppercase = {
+                "uppercase-match", DIRECT_FAULT_NONE, upper_wrapped, 1, 0, 0,
+                NULL, OBS_MODE_NONE
+            };
+
+            direct_wrap_check(db, upper_sql, &uppercase);
+        }
+        free(upper_wrapped);
+        free(upper_sql);
+
+        direct_wrap_check(db, people_sql, &people_prepare_fails);
+        free(people_family);
+        free(people_sql);
+        direct_wrap_check(db, emby_all_words_unscoped_sql, &applied_alone);
+        direct_wrap_check(db, links_sql, &applied_composed);
+        direct_wrap_check(db, emby_all_words_bound_delete_sql, &bound_delete);
+        direct_wrap_check(db, emby_all_words_with_delete_sql, &with_delete);
+        direct_wrap_check(db, emby_all_words_unscoped_sql, &alone_prepare_fails);
+        direct_wrap_check(db, emby_all_words_unscoped_sql, &alone_wrong_tail);
+        direct_wrap_check(db, links_sql, &composed_prepare_fails);
+        direct_wrap_check(db, links_sql, &composed_wrong_tail);
+        direct_wrap_check(db, links_sql, &composed_both_fail);
+    }
+
+    /* Control, then the tokenizer faults. A failure that cannot change (no
+     * FTS5 API) is cached for the connection's life; a failure of one call
+     * (a tokenize error, a create error that a retry can clear) passes that
+     * call through, and a later call on the same connection swaps. Each row
+     * gets its own connection, so a cached failure cannot reach another row. */
+    {
+        static const struct {
+            int fault;
+            const char *label;
+            const char *role;
+            int cached;
+        } faults[] = {
+            {1, "no-fts5-api", "fault-no-fts5-api", 1},
+            {2, "tokenize-error", "fault-tokenize-error", 0},
+            {3, "create-transient", "fault-create-transient", 0},
+        };
+        sqlite3 *control = rsh_context_db(context, "tokenizer-control");
+        char label[96];
+        size_t i;
+
+        direct_wrap_register_scalar(control);
+        text = direct_wrap_scalar_text(control, atoms);
+        require_str_eq("direct-all-words/tokenizer-control", text, and_atoms);
+        free(text);
+
+        for (i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+            sqlite3 *fault_db = rsh_context_db(context, faults[i].role);
+
+            direct_wrap_register_scalar(fault_db);
+            emby_fts_rewrite_test_set_tokenizer_fault(faults[i].fault);
+            text = direct_wrap_scalar_text(fault_db, atoms);
+            snprintf(label, sizeof(label), "direct-all-words/tokenizer-%s", faults[i].label);
+            require_str_eq(label, text, atoms);
+            free(text);
+            emby_fts_rewrite_test_set_tokenizer_fault(0);
+            text = direct_wrap_scalar_text(fault_db, atoms);
+            snprintf(
+                label, sizeof(label), "direct-all-words/tokenizer-%s-later",
+                faults[i].label
+            );
+            require_str_eq(label, text, faults[i].cached ? atoms : and_atoms);
+            free(text);
+        }
+    }
+    emby_fts_rewrite_test_set_tokenizer_fault(0);
+
+    free(links_composed);
+    free(links_family);
+    free(links_repl);
+    free(links_sql);
+    free(wrapped_unscoped);
+    return SQLITE_OK;
+}
+
+/* One connection per row that must not share state: each tokenizer row needs
+ * a connection with no earlier tokenizer state. */
+#define EMBY_DIRECT_ALL_WORDS_DB(db_role, db_path) \
+    { \
+        .role = (db_role), \
+        .relative_path = (db_path), \
+        .kind = RSH_DB_CANDIDATE, \
+        .storage = RSH_DB_RELATIVE, \
+        .setup_profile = EMBY_PROFILE_FIXTURE_CANARY \
+    }
+
+static const rsh_db_spec emby_direct_all_words_dbs[] = {
+    EMBY_DIRECT_ALL_WORDS_DB("candidate", "library.db"),
+    EMBY_DIRECT_ALL_WORDS_DB("tokenizer-control", "tokenizer-control/library.db"),
+    EMBY_DIRECT_ALL_WORDS_DB("fault-no-fts5-api", "fault-no-fts5-api/library.db"),
+    EMBY_DIRECT_ALL_WORDS_DB("fault-tokenize-error", "fault-tokenize-error/library.db"),
+    EMBY_DIRECT_ALL_WORDS_DB("fault-create-transient", "fault-create-transient/library.db"),
+};
+
+#undef EMBY_DIRECT_ALL_WORDS_DB
+
+static const rsh_case_spec emby_direct_all_words_cases[] = {
+    {
+        .label = "direct-all-words",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_FAULT_MATRIX,
+            .assert_custom = rsh_custom_adapter_emby_direct_all_words,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_direct_all_words_phases, "direct-all-words",
+    emby_direct_all_words_dbs, emby_direct_all_words_cases
+);
+
+/* A function of the scalar's name that the app registered first: the wrap is
+ * unavailable, the original is prepared, and the app function never runs. The
+ * run turns the fan-out, dashboard, and person-list knobs off, so the wrap is
+ * the only edit that can apply to the statement. */
+static int rsh_custom_adapter_emby_direct_all_words_collision(
+    const rsh_case_context *context,
+    const void *immutable_data
+) {
+    sqlite3 *db = rsh_context_db(context, "candidate");
+    const direct_wrap_expect collision = {
+        "scalar-collision", DIRECT_FAULT_NONE, emby_all_words_unscoped_sql,
+        0, 1, 1, "scalar_unavailable", OBS_MODE_EMBY_FTS_ALL_WORDS
+    };
+
+    (void)immutable_data;
+    g_collision_scalar_calls = 0;
+    require_int(
+        "direct-all-words/collision-register",
+        sqlite3_create_function_v2(
+            db, "dshadow_emby_fts_rewrite", 1, SQLITE_UTF8, NULL,
+            scalar_collision_tripwire, NULL, NULL, NULL
+        ),
+        SQLITE_OK
+    );
+    direct_wrap_check(db, emby_all_words_unscoped_sql, &collision);
+    require_int("direct-all-words/collision-calls", g_collision_scalar_calls, 0);
+    return SQLITE_OK;
+}
+
+static const rsh_case_spec emby_direct_all_words_collision_cases[] = {
+    {
+        .label = "direct-all-words-collision",
+        .kind = RSH_CASE_CUSTOM,
+        .build_mask = RSH_BUILD_EMBY_DIRECT,
+        .data.custom = {
+            .kind = RSH_CUSTOM_FAULT_MATRIX,
+            .assert_custom = rsh_custom_adapter_emby_direct_all_words_collision,
+        }
+    }
+};
+DEFINE_EMBY_SCALAR_PHASE(
+    emby_direct_all_words_collision_phases, "direct-all-words-collision",
+    emby_direct_fail_open_family_dbs, emby_direct_all_words_collision_cases
 );
 
 static const direct_mixed_fail_open_case emby_direct_fail_open_mixed_cells[] = {
@@ -11606,6 +13683,10 @@ static const rsh_env_assignment emby_negative_control_env[] = {
         .value = {.state = RSH_ENV_VALUE, .value = "1"}
     },
     {
+        .name = "SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE",
+        .value = {.state = RSH_ENV_UNSET}
+    },
+    {
         .name = "SQLITE3_DISABLE_STMT_TRACE",
         .value = {.state = RSH_ENV_UNSET}
     },
@@ -11795,6 +13876,34 @@ static const rsh_suite_spec emby_suite_spec = {
         .matrix_phase_count = sizeof(matrix_rows) / sizeof((matrix_rows)[0]) \
     }
 
+#define NATIVE_BOTH_RUN(dispatch, env, phase_rows) \
+    { \
+        .dispatch_name = (dispatch), \
+        .pass_label = (dispatch), \
+        .process_kind = RSH_PROCESS_FORK, \
+        .outcome = RSH_OUTCOME_SUCCESS, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .preload_env = (env), \
+        .preload_env_count = sizeof(env) / sizeof((env)[0]), \
+        .capture_scope = RSH_CAPTURE_NONE, \
+        .phases = (phase_rows), \
+        .phase_count = sizeof(phase_rows) / sizeof((phase_rows)[0]) \
+    }
+
+#define NATIVE_BOTH_MATRIX_RUN(dispatch, env, matrix_rows) \
+    { \
+        .dispatch_name = (dispatch), \
+        .pass_label = (dispatch), \
+        .process_kind = RSH_PROCESS_FORK, \
+        .outcome = RSH_OUTCOME_SUCCESS, \
+        .build_mask = RSH_BUILD_EMBY_LINKED | RSH_BUILD_EMBY_DIRECT, \
+        .preload_env = (env), \
+        .preload_env_count = sizeof(env) / sizeof((env)[0]), \
+        .capture_scope = RSH_CAPTURE_NONE, \
+        .matrix_phases = (matrix_rows), \
+        .matrix_phase_count = sizeof(matrix_rows) / sizeof((matrix_rows)[0]) \
+    }
+
 #define NATIVE_EXEC_LOG_RUN(dispatch, env, phase_rows, post_close_rows) \
     { \
         .dispatch_name = (dispatch), \
@@ -11821,6 +13930,14 @@ static const rsh_run_spec emby_runs[] = {
         "direct-shadow", emby_shadow_env, emby_direct_test_api_phases
     ),
     NATIVE_DIRECT_RUN(
+        "direct-all-words", emby_fixture_canary_env,
+        emby_direct_all_words_phases
+    ),
+    NATIVE_DIRECT_RUN(
+        "direct-all-words-collision", emby_all_words_only_env,
+        emby_direct_all_words_collision_phases
+    ),
+    NATIVE_DIRECT_RUN(
         "direct-fail-open-episodes", emby_latest_native_env,
         emby_direct_fail_open_episodes_phases
     ),
@@ -11833,7 +13950,97 @@ static const rsh_run_spec emby_runs[] = {
         emby_direct_fail_open_mixed_phases
     ),
 #endif
-    NATIVE_RUN(
+    NATIVE_BOTH_RUN(
+        "latest-limit-1-probes", emby_latest_native_env,
+        emby_latest_probe_limit_one_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "fanout-410-sql", emby_fanout_zero_env, emby_fanout_410_sql_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "fanout-410-identity", emby_fanout_zero_env,
+        emby_fanout_410_identity_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-sql", emby_person_list_default_env,
+        emby_person_list_sql_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-identity", emby_person_list_default_env,
+        emby_person_list_identity_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-all-on", emby_person_list_all_on_env,
+        emby_person_list_all_on_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-default", emby_person_list_default_env,
+        emby_person_list_knob_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-zero", emby_person_list_zero_env,
+        emby_person_list_knob_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-one", emby_person_list_one_env,
+        emby_person_list_knob_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "person-list-garbage", emby_person_list_garbage_env,
+        emby_person_list_knob_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-episodes-sql", emby_latest_410_env,
+        emby_latest_410_episodes_sql_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-movies-sql", emby_latest_410_env,
+        emby_latest_410_movies_sql_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-mixed-sql", emby_latest_410_env,
+        emby_latest_410_mixed_sql_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-vm-steps-episodes", emby_latest_native_env,
+        emby_latest_vm_steps_episodes_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-vm-steps-movies", emby_latest_native_env,
+        emby_latest_vm_steps_movies_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-vm-steps-mixed", emby_latest_native_env,
+        emby_latest_vm_steps_mixed_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-walk-order-episodes", emby_latest_native_env,
+        emby_latest_walk_order_episodes_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-walk-order-movies", emby_latest_native_env,
+        emby_latest_walk_order_movies_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-walk-order-mixed", emby_latest_native_env,
+        emby_latest_walk_order_mixed_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-limits", emby_latest_410_env, emby_latest_limit20_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "latest-410-fix-b-c", emby_latest_410_env,
+        emby_dashboard_fix_b_c_identity_phases
+    ),
+    NATIVE_BOTH_MATRIX_RUN(
+        "latest-410-mixed-identity", emby_latest_410_env,
+        emby_d6_mixed_identity_matrix_phases
+    ),
+    NATIVE_BOTH_MATRIX_RUN(
+        "latest-410-semantics", emby_latest_410_env,
+        emby_latest_410_semantic_matrix_phases
+    ),
+    NATIVE_BOTH_RUN(
         "positive", emby_fts_default_env, emby_positive_phases
     ),
     NATIVE_RUN("fts-default-on", emby_fts_default_env, emby_fts_default_phases),
@@ -11846,15 +14053,22 @@ static const rsh_run_spec emby_runs[] = {
     NATIVE_RUN(
         "path-negative", emby_fts_zero_env, emby_path_negative_phases
     ),
-    NATIVE_RUN("nonmatch", emby_fts_zero_env, emby_nonmatch_phases),
+    NATIVE_BOTH_RUN("nonmatch", emby_fts_zero_env, emby_nonmatch_phases),
+    NATIVE_BOTH_RUN(
+        "all-words-only", emby_all_words_only_env, emby_all_words_only_phases
+    ),
     NATIVE_RUN("collision", emby_fts_zero_env, emby_collision_phases),
     NATIVE_RUN(
         "authorizer-ownership", emby_fts_zero_env,
         emby_authorizer_ownership_phases
     ),
-    NATIVE_RUN(
+    NATIVE_BOTH_RUN(
         "fixture-canary", emby_fixture_canary_env,
         emby_fixture_canary_phases
+    ),
+    NATIVE_BOTH_RUN(
+        "fixture-canary-fts-off", emby_fixture_canary_fts_off_env,
+        emby_fixture_canary_fts_off_phases
     ),
     NATIVE_RUN(
         "row-parity", emby_fts_zero_env, emby_d6_row_parity_phases
@@ -12029,6 +14243,15 @@ static const rsh_run_spec emby_runs[] = {
         emby_d8_observability_post_close_cases
     ),
     NATIVE_EXEC_LOG_RUN(
+        "latest-410-observability-logs", emby_d8_observability_410_env,
+        emby_d8_observability_phases,
+        emby_d8_observability_post_close_cases
+    ),
+    NATIVE_EXEC_LOG_RUN(
+        "all-words-applied-logs", emby_all_words_log_env,
+        emby_all_words_log_phases, emby_all_words_log_post_close_cases
+    ),
+    NATIVE_EXEC_LOG_RUN(
         "shadow-all-modes", emby_shadow_env,
         emby_shadow_phases,
         emby_shadow_post_close_cases
@@ -12087,6 +14310,8 @@ static const rsh_run_spec emby_runs[] = {
 };
 
 #undef NATIVE_EXEC_LOG_RUN
+#undef NATIVE_BOTH_MATRIX_RUN
+#undef NATIVE_BOTH_RUN
 #undef NATIVE_MATRIX_RUN
 #undef NATIVE_DIRECT_RUN
 #undef NATIVE_RUN

@@ -168,14 +168,14 @@ WITH exact_groups(gk,id,maxdc) AS MATERIALIZED (
   SELECT coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.Id,A.DateCreated
   FROM MediaItems AS A
   WHERE A.Type=8
-    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS))
+    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS) LIMIT 1)
     AND NOT EXISTS (SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId=A.UserDataKeyId AND U0.UserId=$DASHBOARD_USER_ID AND U0.played<>0)
     AND NOT EXISTS (
       SELECT 1 FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_gk_dc
       WHERE B.Type=8
         AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)
         AND ((B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated>A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id<A.Id))
-        AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId IN ($DASHBOARD_ANCESTORS))
+        AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId IN ($DASHBOARD_ANCESTORS) LIMIT 1)
         AND NOT EXISTS (SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=$DASHBOARD_USER_ID AND UB.played<>0)
     )
 ), ranked AS MATERIALIZED (
@@ -195,14 +195,14 @@ WITH ranked(id,dc,gk) AS MATERIALIZED (
   SELECT A.Id,A.DateCreated,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)
   FROM MediaItems AS A INDEXED BY idx_dshadow_emby_latest_episodes_dcn_gk
   WHERE A.Type=8
-    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS))
+    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS) LIMIT 1)
     AND NOT EXISTS (SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId=A.UserDataKeyId AND U0.UserId=$DASHBOARD_USER_ID AND U0.played<>0)
     AND NOT EXISTS (
       SELECT 1 FROM MediaItems AS B INDEXED BY idx_dshadow_emby_latest_gk_dc
       WHERE B.Type=8
         AND coalesce(B.SeriesPresentationUniqueKey,B.PresentationUniqueKey) IS coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey)
         AND ((B.DateCreated IS NOT NULL AND A.DateCreated IS NULL) OR B.DateCreated>A.DateCreated OR (B.DateCreated IS A.DateCreated AND B.Id<A.Id))
-        AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId IN ($DASHBOARD_ANCESTORS))
+        AND EXISTS (SELECT 1 FROM AncestorIds2 AS XB WHERE XB.ItemId=B.Id AND XB.AncestorId IN ($DASHBOARD_ANCESTORS) LIMIT 1)
         AND NOT EXISTS (SELECT 1 FROM UserDatas AS UB WHERE UB.UserDataKeyId=B.UserDataKeyId AND UB.UserId=$DASHBOARD_USER_ID AND UB.played<>0)
     )
   ORDER BY (A.DateCreated IS NULL) ASC,A.DateCreated DESC,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey) ASC LIMIT 12
@@ -265,7 +265,7 @@ WITH eligible(id,gk,dc) AS MATERIALIZED (
   SELECT A.Id,coalesce(A.SeriesPresentationUniqueKey,A.PresentationUniqueKey),A.DateCreated
   FROM MediaItems AS A
   WHERE A.Type=8
-    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS))
+    AND EXISTS (SELECT 1 FROM AncestorIds2 AS X WHERE X.ItemId=A.Id AND X.AncestorId IN ($DASHBOARD_ANCESTORS) LIMIT 1)
     AND NOT EXISTS (SELECT 1 FROM UserDatas AS U0 WHERE U0.UserDataKeyId=A.UserDataKeyId AND U0.UserId=$DASHBOARD_USER_ID AND U0.played<>0)
 ), eligible_groups(gk,maxdc) AS MATERIALIZED (
   SELECT gk,MAX(dc) FROM eligible GROUP BY gk

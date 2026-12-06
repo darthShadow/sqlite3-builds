@@ -280,7 +280,7 @@ It proves:
 - MATCH scalar insertion plus membership `EXISTS` rewrite for type and
   presentation shapes.
 - scalar OR-to-AND behavior and unchanged fallback for unsupported expressions,
-  NULL, integer, and blob values.
+  NULL, integer, and blob values, in both builds.
 - same-name scalar collision, authorizer-denied probe, and ownership replacement
   fail open.
 - structural misses for fast-form input, duplicate MATCH sites, literal RHS
@@ -301,7 +301,56 @@ It proves:
   No-guard is
   matcher-non-applying: Type=5 passes, guarded-tail miss logs capture_miss, and
   original SQL prepares.
-- fixture canaries under `tests/fixtures/emby-fts-rewrite/`.
+- fixture canaries under `tests/fixtures/emby-fts-rewrite/`. With the FTS knob
+  on, the `fast-exists`, `string-anchor-passthrough`,
+  `comment-anchor-passthrough`, `fanout-people`, and `fanout-links-search`
+  fixtures expect their `.wrapped.expected.sql` text (the source, or the family
+  edit, with the one match parameter wrapped). The `fixture-canary-fts-off` run
+  holds their twins with the FTS knob off: the pre-wrap bytes and zero wrappers.
+- Emby 4.10.3 rows, each run in the linked and direct builds unless noted:
+  Latest alternatives and the `LIMIT 1` seek (`latest-410-*-sql`,
+  `latest-410-limits`, `latest-410-fix-b-c`, `latest-410-mixed-identity`,
+  `latest-410-semantics`, `latest-limit-1-probes`, the VM-step ceilings
+  `latest-410-vm-steps-*`, and the walk-order rows `latest-410-walk-order-*`);
+  People and links-search forms
+  (`fanout-410-sql`, `fanout-410-identity`); and the person list
+  (`person-list-sql`, `person-list-identity`, `person-list-all-on`, and the
+  knob rows `person-list-default`, `-zero`, `-one`, `-garbage`). The 4.10.3
+  observability record row `latest-410-observability-logs` is linked-only; its
+  twins are the `latest-410-*-sql` rows. The VM-step ceilings are 2x the shipped
+  form's step count on a sparse-ancestor fixture (12 of 6000 episodes and of 6000
+  movies sit under the ancestor) that carries the two production `AncestorIds2`
+  indexes and runs no `ANALYZE`; they keep the date-first walk off for a sparse
+  ancestor, and `latest-limit-1-probes` asserts the `LIMIT 1` text. The
+  walk-order rows seed 20000 ancestor rows so the walk runs, with 30 groups whose
+  key order differs from their date order, and require the groups the rewritten
+  statement returns to equal an explicit `GROUP BY ... ORDER BY max(dc) DESC,
+  gk LIMIT N`. The linked-only correlated-probe plan check
+  (`latest_eqp_probes_correlated`) does not run in the direct build.
+- the all-words wrap: scalar rows for ASCII, accented, Cyrillic, and CJK words,
+  an emoji word and a punctuation-only word that are dropped, a single word
+  that passes through, and invalid UTF-8 that passes through; `all-words-only`
+  (FTS on, fan-out, dashboard, and person-list off) for a wrap-only search and a
+  CTE-led search, and for a bound `DELETE` and a `WITH ... DELETE` that prepare
+  their original SQL because the combined statement is not read-only. The
+  linked-only `bound-delete-readonly` and `with-delete-readonly` rows have the
+  direct twin `direct-all-words`, which also asserts the `not_readonly`,
+  `rewritten_prepare_failed`, `tail_mismatch`, and `scalar_unavailable` skip
+  reasons with mode `fts+all_words`, the fallback order (a failed wrap keeps the
+  family edit, then the original), candidate and original prepare counts, an
+  all-uppercase bound search that the wrap still takes, and the tokenizer
+  failure paths on a connection of their own per row (a forced missing FTS5 API
+  passes the input through and is cached for the connection; a forced
+  `xTokenize` error or a transient creation failure passes that one call
+  through, and a later call on the connection swaps). The scalar-collision row
+  runs as `direct-all-words-collision` with fan-out, dashboard, and person-list
+  off. `direct-shadow` adds a wrap-only and a composed statement. The linked
+  `all-words-applied-logs` run requires two `rewrite_applied ... mode=fts+all_words`
+  records (the wrap-only and the composed statement) and one
+  `fanout+links_search` record. The linked shadow log row requires at least one
+  `rewrite_shadowed ... mode=fts+all_words` record and two
+  `reason=not_readonly mode=fts+all_words` skip records (the bound `DELETE` and
+  the `WITH ... DELETE`); the observability rows (FTS off) require none.
 - exact tracked-fixture Episodes SQL across literal LIMIT `1..32` plus an Episodes semantic
   fixture before and after full `ANALYZE`: singleton, distinct-date duplicate,
   equal-date lower-`Id` tie, mixed NULL/non-NULL dates, all-NULL dates, NULL

@@ -134,6 +134,10 @@ Project-specific guidance:
   `SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE` (Episodes-Latest, movies-Latest, and
   mixed-Latest) enables on literal `0`; unset, literal `1`, and every other value disable.
   All three are fail-open and independent of `SQLITE3_DISABLE_AUTOPRAGMA`.
+  Keep the Emby person-list rewrite opt-out (default-on in the Emby build):
+  literal SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE=1 disables; unset, literal 0,
+  and every other value enable. It fails open and is independent of
+  SQLITE3_DISABLE_AUTOPRAGMA and the other Emby knobs.
   Knob naming:
   `SQLITE3_DISABLE_<ENGINE>_<PURPOSE>_REWRITE`.
 - Do not create or modify `AGENTS.md` here unless explicitly asked; the root

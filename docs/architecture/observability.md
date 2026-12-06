@@ -58,8 +58,11 @@ rewriting. Plex modes are `fts+tag_type`, `guid+like-null`,
 `taggings+membership`, `ondeck`, and `analyze+stats_reload`. Emby modes are
 `fts+membership`, `fanout+resume`, `fanout+browse`, `fanout+favorites`,
 `fanout+people`, `fanout+links_search`, `fanout+resume_simple`,
-`fanout+similar`, `dashboard+episodes_latest`, `dashboard+movies_latest`, and
-`dashboard+mixed_latest`. No compatibility alias exists for the Episodes mode.
+`fanout+similar`, `dashboard+episodes_latest`, `dashboard+movies_latest`,
+`dashboard+mixed_latest`, `fanout+person_list`, and `fts+all_words`. No
+compatibility alias exists for the Episodes mode. `fts+all_words` is the
+all-words wrap: it logs beside a family record when the wrap composes with a
+family candidate, and alone when the wrap is the only edit.
 
 Shadow mode emits `rewrite_shadowed` after a candidate matches and verifies but
 before the wrapper finalizes it and retries original SQL.
@@ -91,8 +94,12 @@ literals are normalized, same-type literal lists collapse across cardinality,
 and parameter tokens retain their exact bytes. Lexer errors and a full or
 unavailable set fall back to first/periodic sampling and never increase output.
 This capture
-uses `pre_l1`, `select_anchor`, `ancestor_slot`, and `membership` for People;
-links-search also uses `tail_anchor` and `type_slot`; and dashboard Latest uses
+uses `pre_l1`, `select_anchor`, `ancestor_slot`, and `membership` for People,
+plus `type_slot` for the Emby 4.10.3 People form;
+links-search also uses `tail_anchor` and `type_slot`; the person list, after
+its `ItemPeopleFilters` discriminator, uses `links_cte`, `links_shape`,
+`links_slot`, `outer_join`, `outer_person`, and `membership`; and dashboard
+Latest uses
 `prefix`, `select_anchor`, `ancestor_slot`, `from_anchor`, `projection`,
 `tail_anchor`, `user_slot`, and `limit`. Positively parsed unsupported dashboard
 limits and detected bind parameters instead use `reason=out_of_scope` with
@@ -137,8 +144,10 @@ the exemplar handle while `count=` is process-wide. Probe errors remain
 unsuppressed. This path has no clientdata allocation dependency.
 Other fail-open rewrite reasons are `scalar_unavailable` for Emby FTS,
 `index_probe_error`, `build_failed`, `rewritten_prepare_failed`,
-`tail_mismatch`, `bind_count_mismatch`, and `column_count_mismatch` for the
-verified Plex GUID-LIKE and On-Deck rewrites. They do not carry capture SQL.
+`tail_mismatch`, `not_readonly` for the Emby all-words wrap (mode
+`fts+all_words`, logged when the combined statement is not read-only), and
+`bind_count_mismatch` and `column_count_mismatch` for the verified Plex
+GUID-LIKE and On-Deck rewrites. They do not carry capture SQL.
 `SQLITE3_DISABLE_OBSERVABILITY` gates helper logs independently of
 `SQLITE3_DISABLE_STMT_TRACE`; pure passthrough and clean-miss paths do not log.
 

@@ -464,8 +464,13 @@ milestone lands.
   `0`, and every other value enable. The Emby dashboard rewrite is opt-in:
   `SQLITE3_DISABLE_EMBY_DASHBOARD_REWRITE=0` enables Episodes-Latest,
   movies-Latest, and mixed-Latest; unset, literal `1`, and every other value
-  disable all three. These Emby rewrites fail open and are independent
-  of `SQLITE3_DISABLE_AUTOPRAGMA`.
+  disable all three. The Emby person-list rewrite is opt-out and default-on:
+  literal `SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE=1` disables it; unset,
+  literal `0`, and every other value enable it. These Emby rewrites fail open
+  and are independent of `SQLITE3_DISABLE_AUTOPRAGMA`. The Emby FTS knob also
+  governs the all-words wrap (mode `fts+all_words`): the wrap is kept only when
+  the combined statement is read-only, so a write statement that carries a
+  match site prepares its original SQL.
 - Runtime optimize has two successful per-path cadences: LIMITED defaults to
   1800 seconds, sets `PRAGMA main.analysis_limit=0`, and runs
   `PRAGMA main.optimize=0x10002` with a 3-second deadline; FULL defaults to
