@@ -1222,7 +1222,7 @@ assert_fails_with latest-mixed-carrier-swap \
 assert_fails_with latest-mode-comment-only \
   'Emby Episodes Latest producer manifest active-token gate invalid'
 assert_fails_with latest-producer-total \
-  'Emby producer token total drift: observed=65 expected=64'
+  'Emby producer token total drift: observed=87 expected=86'
 assert_fails_with latest-helper-arity \
   'Emby Latest helper emby_projection_column_count active declaration arity drifted'
 assert_fails_with latest-bound-guard \

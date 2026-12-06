@@ -474,6 +474,30 @@ connection may drive up to eight concurrent sort workers at that cap. The
 SORTERREF compile default activates the 512 B threshold even on code paths that
 do not run the runtime `sqlite3_config` re-assert.
 
+### STAT4 Sample Count
+
+The shared compile flags pin `-DSQLITE_STAT4_SAMPLES=64` in `build/Build.sh`, so
+the static CLI and both libraries write up to 64 samples per index when
+`ANALYZE` runs (the SQLite default is 24). `tests/check_pin_alignment.sh`
+requires that flag line. Every `ANALYZE` keeps every table and index; nothing
+filters `sqlite_stat4` rows. Decision record:
+[0001](../adr/0001-raise-stat4-samples-not-filter.md).
+
+The count is a writer-side limit; readers use whatever rows `sqlite_stat4`
+holds. An existing database keeps its old samples until the next `ANALYZE`.
+For Plex, `ANALYZE` runs through the Plex library, so the library's compile-time
+count decides what Plex writes. For Emby, the writer is the operator's
+`GENERIC_SQLITE_BINARY` CLI run by maintenance, and the library itself when
+runtime optimize is enabled (literal `SQLITE3_DISABLE_RUNTIME_OPTIMIZE=0`; its
+FULL tier runs `ANALYZE main;`). An Emby server gets 64 samples after that CLI
+is the 64-sample build and maintenance has run once, or after the library's
+`ANALYZE`.
+
+The count costs time and memory on every connection open, because the planner
+loads the samples with the schema. On a Plex library the measured cost per open
+is 1.734 ms and 359826 bytes of schema memory at 24 samples, against 3.374 ms and
+741317 bytes at 64. Full-database `ANALYZE` time does not change with the count.
+
 The library profile pins `-DSQLITE_DEFAULT_AUTOVACUUM=0`.
 `scripts/optimize_media_servers.sh` sets `PRAGMA auto_vacuum=NONE` explicitly
 during planned-downtime database rebuilds, matching the compile default.

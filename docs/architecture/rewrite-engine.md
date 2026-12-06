@@ -647,7 +647,55 @@ The scalar function registers per connection when no same-name function already
 exists. It is deterministic, direct-only, and guarded by an ownership canary.
 The scalar rewrites only flat uppercase `OR` chains of quoted trailing-prefix
 atoms into `AND`; unsupported values, NULL, non-text values, and parser doubt
-return the original value unchanged.
+return the original value unchanged. An atom is `("word"*)`; the word holds no
+space, parenthesis, star, or quote, and its bytes at `0x80` and above must form
+valid UTF-8 (invalid UTF-8 keeps the whole input as Emby sent it). The scalar
+then asks FTS5's `unicode61` tokenizer, created with Emby's own arguments
+(`remove_diacritics 2`), how many tokens each atom yields, and drops the atoms
+with none (an emoji or a punctuation-only word). If fewer than two atoms
+remain, the input passes through unchanged; otherwise the remaining atoms are
+joined with `AND`. One tokenizer per connection lives in its own clientdata
+key; its destructor deletes the tokenizer and frees the holder when the
+connection closes. A failure that cannot change (no FTS5 API, an old API
+version, a tokenizer that cannot be created) passes the input through unchanged
+and is cached on the connection, so it is not retried per call. A call that is
+cancelled or runs out of memory, whether while creating the tokenizer or inside
+`xTokenize`, passes only that one search through unchanged; the next search on
+the connection tries again.
+
+### All-Words Wrap
+
+The wrap applies the scalar to any Emby statement with one bare
+`fts_search9 match <param>` site, not only the membership shape above. It lives
+in the slow-path commit point of `emby_slow_rewrite_prepare`, governed by the
+same FTS knob; the fan-out, dashboard, and person-list knobs still govern their
+own edits. The base is the family candidate when one was built (People,
+links-search, and person-list candidates copy the match site verbatim), else
+the original text. If the base holds exactly one bare site, the combined text
+wraps that parameter as `dshadow_emby_fts_rewrite(<param>)`. A base with no
+site, two sites, or an already wrapped site commits without the wrap. The site
+check, including its first-pass byte scan, compares `fts_search9` and `match`
+without regard to ASCII case. A Latest candidate carries no match site.
+
+The wrap is kept only if the combined statement prepares, its tail maps back to
+the original, and `sqlite3_stmt_readonly` returns 1 on it. A bound `DELETE` or
+a `WITH ... DELETE` that carries a match site therefore prepares its original
+SQL, because the AND form would change which rows it deletes. A `WITH ...
+SELECT` that carries one site is wrapped.
+
+Fallback order, each step only after the one before fails: the combined
+candidate; the family candidate alone, with its own fallback to the original;
+the original SQL. A valid People, links, or person-list edit survives a failed
+wrap. Each failed wrap step logs `event=rewrite_skipped target=emby
+reason=<reason> mode=fts+all_words` with `scalar_unavailable`, `build_failed`,
+`rewritten_prepare_failed`, `tail_mismatch`, or `not_readonly`; a base that
+fails the one-site re-check logs nothing.
+
+With shadow mode on, both records are `rewrite_shadowed` (the family record,
+then `fts+all_words`) and the original SQL is prepared. Applied records follow
+the same order. Exactly two commit points stay: this one and the
+`fts+membership` path in `emby_fts_rewrite_prepare`, which already wraps and is
+unchanged.
 
 Misses and disabled paths call the downstream Plex rewrite helper unchanged.
 Scalar collision, authorizer denial, ownership mismatch, allocation failure,
@@ -690,12 +738,50 @@ that reference with a parenthesized OR of the one-level and two-level
 correlated `EXISTS` arms. Slot, tail, or membership drift fails open through
 the links-search capture-miss path.
 
+Emby 4.10.3 changes two forms. People carries the type list between its
+membership pre- and post-anchors; the rewrite emits one correlated `EXISTS`
+over `ItemPeople2` joined to `MediaItems` that keeps the type list and probes
+the ancestors per item. Links-search carries one inner `MediaItems` join,
+byte-equal in both CTE levels; the rewrite copies that join into the one-level
+and two-level `EXISTS` arms. The 4.9.x forms keep their existing rewrites.
+Scalar-ancestor People and links forms and the simple `Type=2` links CTE keep
+logging `capture_miss`.
+
 All fan-out families fail open. Applied logs use the shared
 first/every-1024th/new schema with `target=emby mode=fanout+<family>`.
 Capture-gated fan-out structural drift logs the shared full raw-source record with
 `event=rewrite_skipped target=emby reason=capture_miss mode=fanout+...`, a
 first-failure `sub_reason`, length, and correlation, then prepares the original
 SQL.
+
+## Emby Person-List Rewrite
+
+The 4.10.3 person list (person-items) names one person in both CTE copies and in
+the outer join, and filters on the membership arm
+`(A.Id in WithAncestors OR A.Id in WithItemLinkItemIds)` as a top-level `WHERE`
+conjunct. SQLite prices an `IN (subquery)` at a fixed 25 rows, and with the
+library's `sqlite_stat4` statistics the planner takes that guess, so the
+unrewritten page is about five times slower than plain Emby. The rewrite turns the two membership terms into
+correlated `EXISTS` probes over the CTEs, the fan-out family's form. Projection,
+grouping, ordering, and LIMIT stay unchanged. See
+`docs/adr/0002-person-list-rewrite-not-planner-patch.md`.
+
+The family is opt-out and default-on: literal
+`SQLITE3_DISABLE_EMBY_PERSON_LIST_REWRITE=1` disables it; unset, literal `0`,
+and every other value enable it. It is independent of the FTS, fan-out, and
+dashboard knobs and of `SQLITE3_DISABLE_AUTOPRAGMA`. It runs after the fan-out
+matchers and before the dashboard matchers, under the same `WithAncestors`
+pre-gate and single-statement check. The matcher stays silent unless the
+statement carries the `ItemPeopleFilters` token, then requires matching
+numeric type lists in both CTE copies, equal person ids at the three sites, and
+the membership arm exactly once as a depth-0 `WHERE` conjunct: right after an
+`AND`, and followed by an `AND`, `GROUP`, `HAVING`, `WINDOW`, `ORDER`, `LIMIT`,
+`UNION`, `INTERSECT`, `EXCEPT`, `;`, or the end of the statement. Any other
+following text (`IS NOT TRUE`, `IS FALSE`, `IS NULL`) declines, because those
+operators tell NULL from false, which `IN` and `EXISTS` do not share. A capture miss
+logs `reason=capture_miss mode=fanout+person_list` with `sub_reason` `links_cte`,
+`links_shape`, `links_slot`, `outer_join`, `outer_person`, or `membership`.
+Applied and shadow records use `target=emby mode=fanout+person_list`.
 
 ## Emby Dashboard Latest Rewrites
 
@@ -722,6 +808,16 @@ literal limit outside `1..32` emits
 `reason=out_of_scope sub_reason=limit_unsupported`. Limit parse failure remains
 `reason=capture_miss sub_reason=limit`. Generated SQL renders either validated
 source form as `AncestorId IN (<captured slot>)`.
+
+Each Latest matcher accepts the 4.9.x tail and the Emby 4.10.3 tail, each
+whole. The 4.10.3 played filter is
+`(UserDatas.Played=0 or UserDatas.Played is null)`, which selects the same rows
+as `Coalesce(UserDatas.played, 0)=0`, and the movies groups order by
+`MAX(A.DateCreated)`. The generated statements keep the group key and output
+contract; the existence probes against `AncestorIds2` carry `LIMIT 1`, so each
+probe stops at the first matching ancestor row. A group key the vendor does not
+use (for example `Type IN (8,5)` grouped by `PresentationUniqueKey`) keeps
+declining.
 
 The mixed matcher is list-only and requires the exact discriminator
 `where A.Type in (8,5) `, the captured 19-column projection, the shared Latest
